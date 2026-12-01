@@ -31,7 +31,7 @@ On A, verify the signature against the **raw** body in constant time, reject tim
 
 ## Android observer
 
-Build the `android/` project using Android Studio with JDK 17+ and Android SDK 35 or Gradle 8.11.1 with `gradle :app:assembleDebug` from `android/`. Install it on the same Android phone that receives Paytm for Business notifications. Enter the gateway HTTPS origin, `ANDROID_DEVICE_ID`, and `ANDROID_OBSERVER_SECRET`. Grant notification access. Use an automatic date and time setting. Android may defer background jobs and notifications while the phone is offline or battery-restricted. The observer retries queued deliveries and keeps its signing key in Android Keystore. The receiver only accepts Paytm for Business alerts, and raw notification text is not retained in Firebase. The observer supports one configured device.
+Download the [test APK](android/download/upi-gateway-observer-debug.apk), or build the `android/` project using Android Studio with JDK 17+ and Android SDK 35 or Gradle 8.11.1 with `gradle :app:assembleDebug` from `android/`. Install it on the same Android phone that receives Paytm for Business notifications. Enter the gateway HTTPS origin, `ANDROID_DEVICE_ID`, and `ANDROID_OBSERVER_SECRET`. Grant notification access. Use an automatic date and time setting. Android may defer background jobs and notifications while the phone is offline or battery-restricted. The observer retries queued deliveries and keeps its signing key in Android Keystore. The receiver only accepts Paytm for Business alerts, and raw notification text is not retained in Firebase. The observer supports one configured device.
 
 ## Gmail observer
 

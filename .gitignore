@@ -10,3 +10,4 @@ android/local.properties
 android/**/build/
 *.apk
 *.jks
+!android/download/upi-gateway-observer-debug.apk
