@@ -1,6 +1,6 @@
 {
   "framework": null,
-  "installCommand": "npm ci",
+  "installCommand": "npm ci --omit=dev",
   "buildCommand": "npm run build",
   "outputDirectory": "public",
   "functions": {
@@ -26,10 +26,9 @@
         },
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self' https://secure.paytmpayments.com https://securestage.paytmpayments.com; base-uri 'none'; frame-ancestors 'none'"
+          "value": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
         }
       ]
     }
   ]
 }
-

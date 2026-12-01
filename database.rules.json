@@ -7,6 +7,11 @@
         ".indexOn": [
           "createdAt"
         ]
+      },
+      "businessOrders": {
+        ".indexOn": [
+          "createdAt"
+        ]
       }
     }
   }
