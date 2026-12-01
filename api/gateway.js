@@ -42,6 +42,17 @@ export default async function handler(req,res){
  try{
   const action=String(req.query?.action||'');
   if(action==='health'&&req.method==='GET')return json(res,200,{service:'UPI Gateway',status:'online'});
+  // Short-lived capability, limited to a single fixed Rs 1 test order. No merchant secrets are returned.
+  if(action==='controlled-test'&&req.method==='GET'){
+   if(Date.now()>Date.parse('2026-12-01T12:35:00Z')||typeof req.query?.cap!=='string'||!same(hash(req.query.cap),'6492ae85f5ad5e247d0d461f4419ba8be83ce47447b9a34c7174aa4a063dab74'))throw fail(404,'Not found');
+   if(!enabled())return json(res,503,{error:'Payment setup incomplete',databaseConfigured:dbConfigured(),merchantConfigured:configured(),apiConfigured:!!secret('GATEWAY_API_KEY'),signingConfigured:!!secret('GATEWAY_SIGNING_SECRET'),paymentsEnabled:process.env.PAYMENTS_ENABLED==='true'});
+   const reference='LIVE-TEST-20261201-1739',a=account(),now=Date.now();
+   const r=await transaction('businessReferences/'+hash(reference),x=>x?undefined:{id:'UPI'+randomBytes(14).toString('hex'),reference,amount:100,account:a.fingerprint,createdAt:now,expiresAt:now+15*60000});
+   if(r.value.amount!==100||r.value.account!==a.fingerprint)throw fail(409,'Test reference conflict');
+   const o=await transaction(path(r.value.id),x=>x?undefined:{...r.value,status:'PENDING',updatedAt:now});
+   const current=await refresh(o.value),v=view(current,true);
+   return json(res,200,{...v,checkoutUrl:link(v.id),...(v.canPay?await qr(current):{}),lookup:lookupEnabled(),autoConfirm:autoConfirm()});
+  }
   if(req.method!=='POST')throw fail(405,'Method not allowed');
   const admin=auth(req,'GATEWAY_ADMIN_TOKEN'),merchant=auth(req,'GATEWAY_API_KEY'), b=body(req);
   if(action==='admin'){
