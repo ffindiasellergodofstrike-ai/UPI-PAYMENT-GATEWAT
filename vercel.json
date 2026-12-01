@@ -3,6 +3,11 @@
   "installCommand": "npm ci",
   "buildCommand": "npm run build",
   "outputDirectory": "public",
+  "functions": {
+    "api/gateway.js": {
+      "maxDuration": 60
+    }
+  },
   "headers": [
     {
       "source": "/(.*)",
@@ -21,9 +26,10 @@
         },
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+          "value": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self' https://secure.paytmpayments.com https://securestage.paytmpayments.com; base-uri 'none'; frame-ancestors 'none'"
         }
       ]
     }
   ]
 }
+
