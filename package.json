@@ -1,15 +1,15 @@
 {
   "name": "private-upi-gateway",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "license": "MIT",
   "engines": {
-    "node": "22.x"
+    "node": "24.x"
   },
   "scripts": {
-    "build": "node --check api/gateway.js && node --check server/business.mjs && node --check server/database.mjs && node --check public/admin.js && node --check public/checkout.js && node --test tests/business.test.mjs",
-    "test": "node --test tests/business.test.mjs"
+    "build": "node --test",
+    "test": "node --test"
   },
   "dependencies": {
     "qrcode": "1.5.4"

@@ -1,9 +1,46 @@
-# Private single-merchant UPI QR gateway
+# UPI Payment Gateway
 
-This is a focused Node/Vercel + Firebase RTDB port of the payment-reference model of Mayank UPI Gateway. The complete original Laravel/MySQL code is retained in the private mayank-source branch; the old SDK is in backup-upipay. This is not a full Laravel feature port. No merchant password, OTP, session token or PG merchant key is used. The legacy lookup is experimental, unsigned and must be used only with Paytm's authorization for your own account. Do not enable automated fulfilment until authorized and independently verified. The software is not an independent payment processor.
+A hosted INR checkout for one merchant. The storefront server creates the order through a Vercel Function. The function reserves a unique payable amount in Firebase Realtime Database and returns an amount-bearing UPI QR and hosted checkout link. A trusted Android phone can report incoming Paytm for Business notifications. Gmail alerts are optional. The storefront can poll or subscribe to signed webhooks.
 
-## Setup
-Set the variables in .env.example in Vercel. Existing Firebase and admin values are retained. Set the MID, Business UPI ID and exact payee name from your own Paytm QR. Create separate random 32-byte hex secrets for GATEWAY_API_KEY and GATEWAY_SIGNING_SECRET. Keep database locked; apply/merge database.rules.json. Set PAYMENTS_ENABLED=true only when you want real QR payments. PAYTM_LEGACY_LOOKUP_ENABLED and PAYTM_AUTO_CONFIRM_ENABLED remain false by default. Do not turn them on without Paytm authorization; after a controlled real ₹1 test check whether the order reference, MID, currency, UPI mode, amount, transaction identifier and timestamp are preserved. The lookup cannot be assumed to work for offline QR accounts. If permitted, enabling lookup polls the provider for stored orders only; it never accepts customer-supplied MID/order references. Without auto confirmation or complete identity, matched evidence remains REVIEW. The administrator can independently confirm actual credited transactions in the Paytm Business passbook. Do not confirm by screenshot or customer claim. No background cron or outbound merchant webhook is implemented; merchant backend and open checkout poll status. Expiry prevents new QR issuance; eligible previously credited payments can still be reconciled within 24h.
+## Deploy
 
-## Merchant API
-POST /api/gateway?action=create with Authorization: Bearer GATEWAY_API_KEY, JSON {"reference":"ORDER-1001","amount":100}. Amount in paise, computed by trusted backend, reference unique. Redirect to checkoutUrl. POST /api/gateway?action=status with same header and {"id":"UPI..."}. Fulfil only a matching SUCCESS, independently test payment and store fulfilment idempotently. Never publish secrets or send them to frontend. Existing PG orders live separately under orders; QR orders under businessOrders. No deletion of existing RTDB data.
+Use Node.js 24 and a Vercel plan that supports commercial use and minutely Cron if you need one-minute Gmail polling and webhook retries. Link this repository, configure the values in `.env.example`, and deploy. Firebase service-account credentials live only in the server environment. The gateway uses the `upigateway/checkoutV2` subtree. Restrict direct client access with Firebase rules. If the database serves other applications, merge the gateway access restrictions into existing rules before deploying them.
+
+Set `PAYTM_UPI_ID` to the verified receiving VPA for your Paytm for Business account and `PAYTM_PAYEE_NAME` to the displayed merchant name. Check that the generated UPI QR resolves to the expected recipient and that an actual test payment to it appears in the Paytm for Business app. Generate separate random secrets, at least 32 characters, for the API, admin, checkout signing, Android, webhook and cron keys. Set `GATEWAY_V2_ENABLED=true` when configuration is ready. The previous API contract is replaced.
+
+## Storefront integration
+
+Keep API credentials on website A's server. Set `MERCHANT_WEBHOOK_URL` to A's HTTPS webhook endpoint. The endpoint is fixed in configuration.
+
+| Method and path | Credentials and input |
+| --- | --- |
+| `POST /api/gateway?action=create` | `Authorization: Bearer <GATEWAY_API_KEY>` and a stable `Idempotency-Key` for the checkout attempt. JSON `{"reference":"A-1234","amount":"550.00","currency":"INR"}`. |
+| `GET /api/gateway?action=status&id=<id>` | Same API bearer. A may poll every 5–10 seconds while the checkout is open. |
+| `POST /api/gateway?action=confirm` | `Authorization: Bearer <GATEWAY_ADMIN_KEY>`. JSON `{"id":"<id>","reference":"<12-digit UTR>"}`. Use after comparing the transfer against the Paytm Dashboard or bank records. |
+| `GET /api/gateway?action=health` | Reports the gateway enable flag. |
+
+Create returns `id`, your `reference`, `requestedAmount`, `payableAmount`, `checkoutUrl`, `expiresAt` (Unix milliseconds), and for a payable order `upiUri` and `qr` (a PNG data URL). Redirect to the checkout link or display the returned QR on A. Render the **exact payable amount** to the customer. Amounts are strings in INR and the gateway computes in integer paise. An order for `550.00` can receive `550.30`. The same payable amount is quarantined for 24 hours after expiry. A rupee band has at most 99 available amounts in that window, and an input with nonzero paise can have fewer. This is a low-volume checkout. For higher volume, use provider-issued per-order identifiers.
+
+Order status is `pending`, `expired`, `detected`, or `succeeded`. Signed Paytm Business alerts are matched by receiving account, exact amount, and time window. The default is automatic `detected` with manual verification for `succeeded`. If you intentionally opt in with `ANDROID_AUTO_CONFIRM=true`, an Android alert can emit `succeeded` with `verification: "android_notification"` when its embedded Paytm timestamp and Android post time agree to the minute and fit the reservation window. Treat this as notification-based matching. A Gmail or post-time-only alert produces `detected`. Dashboard verification produces `verification: "dashboard_verified"`. A merchant can use these verification values to decide when to fulfil.
+
+### Webhook
+
+The gateway saves the webhook in Firebase in the same transaction as the status change. It attempts immediate delivery for Android and merchant confirmation. The maintenance job processes Gmail and retries failed deliveries. The body contains `id`, `type` (`payment.detected` or `payment.succeeded`), `createdAt`, and `payment`. Signatures are `sha256=<hex HMAC-SHA256>` over `<x-gateway-timestamp>.<raw request body>` using `MERCHANT_WEBHOOK_SECRET`.
+
+On A, verify the signature against the **raw** body in constant time, reject timestamps outside a short window such as five minutes, and deduplicate by the signed body’s event ID. The same event ID is reused on retry. Acknowledge with a 2xx after accepting it durably. Events can arrive out of order after retries. Never downgrade a succeeded order when a detected event arrives later. After 12 failed attempts the delivery stays in Firebase as failed for review.
+
+## Android observer
+
+Build the `android/` project using Android Studio with JDK 17+ and Android SDK 35 or Gradle 8.11.1 with `gradle :app:assembleDebug` from `android/`. Install it on the same Android phone that receives Paytm for Business notifications. Enter the gateway HTTPS origin, `ANDROID_DEVICE_ID`, and `ANDROID_OBSERVER_SECRET`. Grant notification access. Use an automatic date and time setting. Android may defer background jobs and notifications while the phone is offline or battery-restricted. The observer retries queued deliveries and keeps its signing key in Android Keystore. The receiver only accepts Paytm for Business alerts, and raw notification text is not retained in Firebase. The observer supports one configured device.
+
+## Gmail observer
+
+Enable Gmail API for your Google Cloud OAuth project. Obtain a refresh token with `https://www.googleapis.com/auth/gmail.readonly` for the merchant mailbox and configure `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET` and `GMAIL_REFRESH_TOKEN`. For a web OAuth client, register the redirect URI used by your consent flow. A Google OAuth consent screen in Testing can issue refresh tokens that expire after seven days. Use an appropriate durable consent configuration for continuous operation.
+
+Set `GMAIL_ALERT_SENDERS` to the exact sending addresses seen on genuine Paytm or bank credit alerts, separated by commas. Optionally filter by a Gmail label ID. The cron job searches recent mail via Gmail API, reads plain-text credit alerts and requires an allowlisted sender, a Gmail DMARC pass and a 12-digit UTR/RRN. It uses a bounded recent scan without modifying the inbox. Alerts that do not expose those fields stay unmatched. Test against redacted samples from your own mailbox before relying on detection. If Android and Gmail carry the same UTR, it can only attach to one order.
+
+## Verification
+
+Run `npm ci && npm test`. The tests simulate the Android and Gmail alerts, atomic order matching, browser checkout and signed webhook deliveries. Live verification requires merchant Android, Gmail and Firebase configuration.
+
+The Android notification format and exact-amount matching follow [PayGate](https://github.com/Phloraxx/payment-api). The Gmail design uses the read-only API and amount/UTR extraction approach documented by [YouPI-PG](https://github.com/youpi-pg/YouPI-PG/blob/main/docs/OBSERVERS_SETUP.md).

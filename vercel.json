@@ -6,6 +6,9 @@
   "functions": {
     "api/gateway.js": {
       "maxDuration": 60
+    },
+    "api/maintenance.js": {
+      "maxDuration": 60
     }
   },
   "headers": [
@@ -29,6 +32,12 @@
           "value": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
         }
       ]
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/maintenance",
+      "schedule": "* * * * *"
     }
   ]
 }

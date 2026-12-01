@@ -1,0 +1,192 @@
+import { createHash, randomInt, randomUUID } from 'node:crypto';
+import { get, transaction } from './database.mjs';
+
+const ROOT = 'checkoutV2';
+const DAY = 86_400_000;
+const WINDOW = 15 * 60_000;
+export const digest = value => createHash('sha256').update(value).digest('hex');
+export const money = paise => (paise / 100).toFixed(2);
+export const problem = (status, message) => Object.assign(new Error(message), { status });
+
+export function amountPaise(value) {
+  if (typeof value !== 'string' || !/^(?:[1-9]\d{0,5}|0)(?:\.\d{1,2})?$/.test(value)) {
+    throw problem(400, 'Send the INR amount as a decimal string');
+  }
+  const [rupees, fraction = ''] = value.split('.');
+  const result = Number(rupees) * 100 + Number(fraction.padEnd(2, '0'));
+  if (result < 100 || result > 9_999_999) throw problem(400, 'Amount must be between ₹1.00 and ₹99,999.99');
+  return result;
+}
+
+export function view(order, now = Date.now()) {
+  const { id, reference, requestedPaise, payablePaise, createdAt, expiresAt, verification } = order;
+  return {
+    id, reference, requestedAmount: money(requestedPaise), payableAmount: money(payablePaise),
+    currency: 'INR', createdAt, expiresAt, verification: verification ?? null,
+    status: order.status === 'pending' && now >= expiresAt ? 'expired' : order.status
+  };
+}
+
+function initialize(state) {
+  state ??= {};
+  for (const key of ['orders', 'idempotency', 'slots', 'alerts', 'references', 'outbox']) state[key] ??= {};
+  return state;
+}
+
+export function reserve(state, input) {
+  state = initialize(state);
+  const previous = state.idempotency[input.key];
+  if (previous) {
+    if (previous.fingerprint !== input.fingerprint) throw problem(409, 'Idempotency key already used with different input');
+    return { state, id: previous.id, created: false };
+  }
+  const base = Math.floor(input.amount / 100) * 100;
+  const minimumOffset = Math.max(1, input.amount - base);
+  let payable;
+  for (let i = 0; i <= 99 - minimumOffset; i++) {
+    const offset = minimumOffset + (input.start + i) % (100 - minimumOffset);
+    const amount = base + offset;
+    if (!state.slots[amount] || state.slots[amount].releaseAt <= input.now) {
+      payable = amount;
+      break;
+    }
+  }
+  if (!payable) throw problem(409, 'All amounts for this rupee value are reserved. Try again later.');
+  const expiresAt = input.now + WINDOW;
+  state.orders[input.id] = {
+    id: input.id, reference: input.reference, requestedPaise: input.amount, payablePaise: payable,
+    createdAt: input.now, expiresAt, status: 'pending', account: input.account
+  };
+  state.slots[payable] = { id: input.id, releaseAt: expiresAt + DAY };
+  state.idempotency[input.key] = { id: input.id, fingerprint: input.fingerprint };
+  return { state, id: input.id, created: true };
+}
+
+export function paymentStore(settings, db = { get, transaction }) {
+  return {
+    async create(input) {
+      const candidate = {
+        ...input, id: randomUUID(), account: settings.account,
+        fingerprint: digest(JSON.stringify([input.amount, input.reference])),
+        key: digest(input.key), start: randomInt(99)
+      };
+      const result = await db.transaction(ROOT, state => {
+        const next = reserve(state, candidate);
+        return next.created ? next.state : undefined;
+      });
+      const orderId = result.value.idempotency[candidate.key].id;
+      return { order: result.value.orders[orderId], created: result.changed };
+    },
+    get(id) { return db.get(ROOT + '/orders/' + id); },
+    snapshot() { return db.get(ROOT); },
+    async observe(alert, now = Date.now()) {
+      const [result] = await this.observeBatch([{ source: alert.source, eventId: alert.eventId, evidence: alert }], now);
+      return result;
+    },
+    async observeBatch(events, now = Date.now()) {
+      const keys = events.map(event => digest(event.source + ':' + event.eventId));
+      const result = await db.transaction(ROOT, existing => {
+        const state = initialize(existing);
+        let changed = false;
+        events.forEach((event, index) => {
+          const key = keys[index];
+          if (state.alerts[key]) return;
+          const outcome = event.evidence ? applyAlert(state, event.evidence, settings, now) : { result: 'ignored' };
+          state.alerts[key] = { ...outcome, at: now };
+          changed = true;
+        });
+        return changed ? state : undefined;
+      });
+      return keys.map(key => result.value.alerts[key]);
+    },
+    async confirm(id, reference, now = Date.now()) {
+      const key = digest(reference);
+      const result = await db.transaction(ROOT, existing => {
+        const state = initialize(existing);
+        const order = state.orders[id];
+        if (!order) throw problem(404, 'Order not found');
+        if (order.account !== settings.account) throw problem(409, 'Order belongs to a different receiving account');
+        if (order.status === 'succeeded') {
+          if (order.confirmedReference && order.confirmedReference !== reference) throw problem(409, 'Order already confirmed');
+          if (order.confirmedReference) return;
+        }
+        if (state.references[key] && state.references[key].id !== id) throw problem(409, 'Transaction reference already matched');
+        if (order.observedReference && order.observedReference !== reference) throw problem(409, 'Reference differs from the observed transfer');
+        const alreadySucceeded = order.status === 'succeeded';
+        state.references[key] = { id, at: now };
+        order.confirmedReference = reference;
+        advance(state, order, 'succeeded', 'dashboard_verified', now, settings, !alreadySucceeded);
+        return state;
+      });
+      return result.value.orders[id];
+    },
+    async maintain(now = Date.now()) {
+      return db.transaction(ROOT, existing => {
+        if (!existing) return;
+        const state = initialize(existing);
+        let changed = false;
+        const remove = (collection, predicate) => {
+          for (const [key, value] of Object.entries(collection)) {
+            if (!predicate(value)) continue;
+            delete collection[key];
+            changed = true;
+          }
+        };
+        remove(state.alerts, event => event.at < now - 2 * DAY);
+        remove(state.slots, slot => slot.releaseAt <= now);
+        remove(state.outbox, event => (event.deliveredAt || event.failedAt || Infinity) < now - 30 * DAY);
+        const protectedOrders = new Set(Object.values(state.outbox).map(event => event.body.payment.id));
+        remove(state.orders, order => order.expiresAt < now - 30 * DAY && !protectedOrders.has(order.id));
+        remove(state.idempotency, request => !state.orders[request.id]);
+        // Transaction references are retained to prevent reuse after order retention.
+        return changed ? state : undefined;
+      });
+    },
+    outbox() { return db.get(ROOT + '/outbox'); },
+    event(id, update) { return db.transaction(ROOT + '/outbox/' + id, update); }
+  };
+}
+
+function applyAlert(state, alert, settings, now) {
+  const slot = state.slots[alert.amountPaise];
+  const order = slot && state.orders[slot.id];
+  const end = alert.occurredAt + (alert.precisionMs || 1) - 1;
+  if (!order || order.account !== settings.account || !Number.isSafeInteger(alert.occurredAt) ||
+      alert.occurredAt < now - DAY || end > now + 60_000 ||
+      alert.occurredAt < order.createdAt || end >= order.expiresAt ||
+      (alert.earliestAt != null && alert.earliestAt < order.createdAt)) {
+    return { result: 'unmatched' };
+  }
+  const referenceKey = alert.reference && digest(alert.reference);
+  if ((referenceKey && state.references[referenceKey] && state.references[referenceKey].id !== order.id) ||
+      (alert.reference && order.observedReference && alert.reference !== order.observedReference) ||
+      (alert.reference && order.confirmedReference && alert.reference !== order.confirmedReference)) {
+    return { result: 'conflict', orderId: order.id };
+  }
+  if (alert.reference) {
+    state.references[referenceKey] = { id: order.id, at: now };
+    order.observedReference = alert.reference;
+  }
+  order.sources = { ...order.sources, [alert.source]: true };
+  if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
+  if (alert.source === 'android' && settings.autoConfirm && alert.precisionMs === 1 && !alert.postTimeOnly) {
+    const eventId = advance(state, order, 'succeeded', 'android_notification', now, settings);
+    return { result: 'succeeded', orderId: order.id, eventId };
+  }
+  if (order.status === 'detected') return { result: 'detected', orderId: order.id };
+  const eventId = advance(state, order, 'detected', alert.source + '_notification', now, settings);
+  return { result: 'detected', orderId: order.id, eventId };
+}
+
+function advance(state, order, status, verification, now, settings, emit = true) {
+  order.status = status;
+  order.verification = verification;
+  if (!emit || !settings.webhookUrl) return null;
+  const type = 'payment.' + status;
+  const id = digest(order.id + ':' + type);
+  state.outbox[id] = {
+    createdAt: now, attempts: 0, nextAt: now,
+    body: { id, type, createdAt: now, payment: view(order, now) }
+  };
+  return id;
+}

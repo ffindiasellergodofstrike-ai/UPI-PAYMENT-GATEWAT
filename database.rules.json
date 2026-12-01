@@ -1,18 +1,6 @@
 {
   "rules": {
     ".read": false,
-    ".write": false,
-    "upigateway": {
-      "orders": {
-        ".indexOn": [
-          "createdAt"
-        ]
-      },
-      "businessOrders": {
-        ".indexOn": [
-          "createdAt"
-        ]
-      }
-    }
+    ".write": false
   }
 }

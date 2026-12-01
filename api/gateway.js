@@ -1,93 +1,136 @@
-import { createHash,createHmac,timingSafeEqual,randomBytes } from 'node:crypto';
-import { get,transaction,dbConfigured } from '../server/database.mjs';
-import { account,configured,lookupEnabled,autoConfirm,qr,lookup } from '../server/business.mjs';
-const hash=s=>createHash('sha256').update(s).digest('hex');
-const same=(a,b)=>typeof a==='string'&&typeof b==='string'&&timingSafeEqual(Buffer.from(hash(a),'hex'),Buffer.from(hash(b),'hex'));
-const secret=k=>{const v=process.env[k];return typeof v==='string'&&v.length>=32&&!/^YOUR_|^CHANGE_ME/i.test(v)?v:null;};
-const auth=(req,k)=>{const v=secret(k);return !!v&&same(req.headers.authorization,'Bearer '+v);};
-const fail=(status,message)=>Object.assign(Error(message),{status});
-const idOK=x=>typeof x==='string'&&/^UPI[a-f0-9]{28}$/.test(x);
-const path=id=>'businessOrders/'+id;
-function appURL(){const u=new URL(process.env.APP_BASE_URL||'https://upigateway-eta.vercel.app');if(u.protocol!=='https:'||u.username||u.password||u.port||u.pathname!=='/'||u.search||u.hash)throw Error('Invalid app URL');return u.origin;}
-function token(id){const k=secret('GATEWAY_SIGNING_SECRET');if(!k)throw fail(503,'Gateway signing secret not configured');return createHmac('sha256',k).update('business-checkout:'+id).digest('hex');}
-const link=id=>appURL()+'/checkout.html#'+id+'.'+token(id);
-function enabled(){return process.env.PAYMENTS_ENABLED==='true'&&dbConfigured()&&configured()&&!!secret('GATEWAY_API_KEY')&&!!secret('GATEWAY_SIGNING_SECRET');}
-const json=(res,code,body)=>res.status(code).json(body);
-function body(req){let b=req.body;if(Buffer.isBuffer(b))b=b.toString('utf8');if(typeof b==='string'){if(b.length>16384)throw fail(413,'Request too large');try{b=JSON.parse(b);}catch{throw fail(400,'Invalid JSON');}}if(!b||typeof b!=='object'||Array.isArray(b)||JSON.stringify(b).length>16384)throw fail(400,'Invalid request');return b;}
-function view(o,merchant=false){const expired=o.expiresAt<=Date.now();return {id:o.id,reference:o.reference,amount:o.amount,status:o.status==='PENDING'&&expired?'EXPIRED':o.status,environment:'production',createdAt:o.createdAt,expiresAt:o.expiresAt,canPay:enabled()&&!expired&&o.status==='PENDING'&&o.account===account().fingerprint,transactionId:merchant&&o.status==='SUCCESS'?o.transactionId||null:null,verification:merchant?o.verification||null:undefined};}
-async function order(id){if(!idOK(id))throw fail(400,'Invalid order ID');const o=await get(path(id));if(!o)throw fail(404,'Order not found');return o;}
-async function claim(o,e){
- // Claim both identifiers before success. If a claim is already bound to another order, stop.
- for(const [kind,ref] of [['txn',e.transactionId],['utr',e.utr]]){
-  if(!ref)continue;
-  const c=await transaction('businessClaims/'+hash(kind+':'+ref),x=>x?undefined:{orderId:o.id,at:Date.now()});
-  if(c.value?.orderId!==o.id)throw fail(409,'Payment reference already linked to a different order');
- }
+import QRCode from 'qrcode';
+import { androidAlert } from '../server/alerts.mjs';
+import { fixedEqual, mac, requireBearer, secret, settings as readSettings } from '../server/config.mjs';
+import { dbConfigured } from '../server/database.mjs';
+import { pollGmail } from '../server/gmail.mjs';
+import { amountPaise, digest, paymentStore, problem, view } from '../server/payments.mjs';
+import { retryEvents, sendEvent } from '../server/webhooks.mjs';
+
+const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const referencePattern = /^[A-Za-z0-9_.:-]{1,100}$/;
+
+function payload(req) {
+  let data = req.body;
+  if (Buffer.isBuffer(data)) data = data.toString('utf8');
+  if (typeof data === 'string') {
+    if (data.length > 16_384) throw problem(413, 'Request too large');
+    try { data = JSON.parse(data); } catch { throw problem(400, 'Invalid JSON'); }
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw problem(400, 'Expected a JSON object');
+  if (JSON.stringify(data).length > 16_384) throw problem(413, 'Request too large');
+  return data;
 }
-async function refresh(o){
- if(['SUCCESS','REVIEW'].includes(o.status)||!lookupEnabled()||Date.now()>o.expiresAt+86400000||o.account!==account().fingerprint)return o;
- const lock=await transaction(path(o.id),x=>!x||x.status!=='PENDING'||Date.now()-(x.lastCheckedAt||0)<15000||Date.now()-(x.checkLease||0)<20000?undefined:{...x,lastCheckedAt:Date.now(),checkLease:Date.now()});
- if(!lock.changed)return lock.value;
- try{
-  const e=await lookup(lock.value);
-  if(!e){const r=await transaction(path(o.id),x=>x?.status==='PENDING'?{...x,checkLease:0}:undefined);return r.value;}
-  await claim(o,e);
-  const automatic=autoConfirm()&&e.identityComplete;
-  const r=await transaction(path(o.id),x=>x?.status==='PENDING'?{...x,...e,status:automatic?'SUCCESS':'REVIEW',verification:automatic?'legacy_provider_match':'legacy_match_requires_review',checkLease:0,updatedAt:Date.now()}:undefined);
-  return r.value;
- }catch{await transaction(path(o.id),x=>x?.status==='PENDING'?{...x,checkLease:0}:undefined);return (await get(path(o.id)));}
+
+function checkoutToken(id) {
+  return mac(secret('GATEWAY_SIGNING_SECRET'), 'checkout-v2:' + id);
 }
-export default async function handler(req,res){
- res.setHeader('Cache-Control','no-store');res.setHeader('Content-Type','application/json; charset=utf-8');
- try{
-  const action=String(req.query?.action||'');
-  if(action==='health'&&req.method==='GET')return json(res,200,{service:'UPI Gateway',status:'online'});
-  // Short-lived capability, limited to a single fixed Rs 1 test order. No merchant secrets are returned.
-  if(action==='controlled-test'&&req.method==='GET'){
-   if(Date.now()>Date.parse('2026-12-01T12:35:00Z')||typeof req.query?.cap!=='string'||!same(hash(req.query.cap),'6492ae85f5ad5e247d0d461f4419ba8be83ce47447b9a34c7174aa4a063dab74'))throw fail(404,'Not found');
-   if(!enabled())return json(res,503,{error:'Payment setup incomplete',databaseConfigured:dbConfigured(),merchantConfigured:configured(),apiConfigured:!!secret('GATEWAY_API_KEY'),signingConfigured:!!secret('GATEWAY_SIGNING_SECRET'),paymentsEnabled:process.env.PAYMENTS_ENABLED==='true'});
-   const reference='LIVE-TEST-20261201-1739',a=account(),now=Date.now();
-   const r=await transaction('businessReferences/'+hash(reference),x=>x?undefined:{id:'UPI'+randomBytes(14).toString('hex'),reference,amount:100,account:a.fingerprint,createdAt:now,expiresAt:now+15*60000});
-   if(r.value.amount!==100||r.value.account!==a.fingerprint)throw fail(409,'Test reference conflict');
-   const o=await transaction(path(r.value.id),x=>x?undefined:{...r.value,status:'PENDING',updatedAt:now});
-   const current=await refresh(o.value),v=view(current,true);
-   return json(res,200,{...v,checkoutUrl:link(v.id),...(v.canPay?await qr(current):{}),lookup:lookupEnabled(),autoConfirm:autoConfirm()});
-  }
-  if(req.method!=='POST')throw fail(405,'Method not allowed');
-  const admin=auth(req,'GATEWAY_ADMIN_TOKEN'),merchant=auth(req,'GATEWAY_API_KEY'), b=body(req);
-  if(action==='admin'){
-   if(!admin)throw fail(401,'Unauthorized');
-   let rows=null,database='not configured';
-   if(dbConfigured()){try{rows=await get('businessOrders',{orderBy:'"createdAt"',limitToLast:100});database='connected';}catch{database='connection failed';}}
-   return json(res,200,{database,paytm:configured()?'configured':'not configured',enabled:enabled()&&database==='connected',environment:'production',lookup:lookupEnabled(),autoConfirm:autoConfirm(),orders:Object.values(rows||{}).sort((a,b)=>b.createdAt-a.createdAt).map(o=>view(o,true))});
-  }
-  if(action==='create'){
-   if(!admin&&!merchant)throw fail(401,'Unauthorized');
-   if(!enabled())throw fail(503,'Payment service is not enabled');
-   if(!Number.isSafeInteger(b.amount)||b.amount<100||b.amount>10000000||typeof b.reference!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(b.reference))throw fail(400,'Invalid reference or amount (100–10000000 paise)');
-   const a=account(), now=Date.now(), index='businessReferences/'+hash(b.reference);
-   const r=await transaction(index,x=>x?undefined:{id:'UPI'+randomBytes(14).toString('hex'),reference:b.reference,amount:b.amount,account:a.fingerprint,createdAt:now,expiresAt:now+15*60000});
-   if(r.value.amount!==b.amount||r.value.account!==a.fingerprint)throw fail(409,'Reference already used with different payment details');
-   const o=await transaction(path(r.value.id),x=>x?undefined:{...r.value,status:'PENDING',updatedAt:now});
-   return json(res,o.changed?201:200,{...view(o.value,true),checkoutUrl:link(o.value.id)});
-  }
-  if(!['status','qr','confirm'].includes(action))throw fail(404,'Unknown endpoint');
-  if(!idOK(b.id))throw fail(400,'Invalid order ID');
-  if(!admin&&!merchant&&!same(b.token,token(b.id)))throw fail(401,'Unauthorized');
-  const o=await order(b.id);
-  if(action==='qr'){
-   if(!view(o).canPay)throw fail(409,'Payment link unavailable');
-   return json(res,200,await qr(o));
-  }
-  if(action==='confirm'){
-   if(!admin)throw fail(401,'Unauthorized');
-   // Administrator must independently check actual credit in the merchant portal.
-   if(!['PENDING','REVIEW'].includes(o.status)||o.account!==account().fingerprint||b.confirmed!==true||b.amount!==o.amount||typeof b.transactionId!=='string'||!/^[A-Za-z0-9_-]{5,128}$/.test(b.transactionId)||o.transactionId&&o.transactionId!==b.transactionId)throw fail(400,'Independent merchant confirmation required');
-   const e={transactionId:b.transactionId,utr:o.utr||null};await claim(o,e);
-   const c=await transaction(path(o.id),x=>x&&['PENDING','REVIEW'].includes(x.status)&&(!x.transactionId||x.transactionId===e.transactionId)?{...x,...e,status:'SUCCESS',verification:'merchant_portal_confirmed',updatedAt:Date.now()}:undefined);
-   if(c.value.status!=='SUCCESS'||c.value.transactionId!==e.transactionId)throw fail(409,'Order changed');
-   return json(res,200,view(c.value,true));
-  }
-  return json(res,200,view(await refresh(o),admin||merchant));
- }catch(e){const code=Number.isInteger(e?.status)?e.status:503;return json(res,code,{error:code===503?'Service unavailable or configuration incomplete':e.message||'Request failed'});}
+
+async function getOrder(store, id) {
+  if (typeof id !== 'string' || !idPattern.test(id)) throw problem(400, 'Invalid order ID');
+  const order = await store.get(id);
+  if (!order) throw problem(404, 'Order not found');
+  return order;
 }
+
+async function paymentInstructions(order, settings) {
+  const result = { ...view(order), checkoutUrl: settings.origin + '/checkout.html#' + order.id + '.' + checkoutToken(order.id) };
+  if (result.status !== 'pending' || order.account !== settings.account) return result;
+  const args = new URLSearchParams({
+    pa: settings.vpa, pn: settings.name, am: result.payableAmount, cu: 'INR', tn: 'Order ' + order.id
+  });
+  const upiUri = 'upi://pay?' + args.toString().replaceAll('+', '%20');
+  return { ...result, upiUri, qr: await QRCode.toDataURL(upiUri, { width: 320, margin: 2 }) };
+}
+
+function readAndroid(req, data, now) {
+  const device = data.deviceId;
+  if (!process.env.ANDROID_DEVICE_ID || !fixedEqual(device, process.env.ANDROID_DEVICE_ID)) throw problem(401, 'Unknown observer');
+  const timestamp = req.headers['x-observer-timestamp'];
+  if (typeof timestamp !== 'string' || !/^\d{10}$/.test(timestamp) || Math.abs(now - Number(timestamp) * 1000) > 120_000 ||
+      typeof data.payload !== 'string' || !fixedEqual(req.headers['x-observer-signature'],
+        mac(secret('ANDROID_OBSERVER_SECRET'), device + '.' + timestamp + '.' + data.payload))) {
+    throw problem(401, 'Invalid observer signature');
+  }
+  let snapshot;
+  try { snapshot = JSON.parse(data.payload); } catch { throw problem(400, 'Invalid observer payload'); }
+  const alert = snapshot && androidAlert(snapshot, device);
+  if (!alert) return null;
+  return alert;
+}
+
+export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent, dbConfigured, readSettings }) {
+  return async function handler(req, res) {
+    res.setHeader('cache-control', 'no-store');
+    const send = (code, data) => res.status(code).json(data);
+    const action = req.query.action;
+    try {
+      if (action === 'health' && req.method === 'GET') return send(200, { ok: true, paymentsEnabled: process.env.GATEWAY_V2_ENABLED === 'true' });
+      if (!['create', 'status', 'checkout', 'android', 'confirm', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');
+      if (req.method !== (action === 'cron' || action === 'status' ? 'GET' : 'POST')) throw problem(405, 'Method not allowed');
+      if (process.env.GATEWAY_V2_ENABLED !== 'true' || !deps.dbConfigured()) throw problem(503, 'Gateway setup incomplete');
+      const settings = deps.readSettings();
+      const store = deps.paymentStore(settings);
+      const now = Date.now();
+      const deliver = async id => {
+        try { await deps.sendEvent(store, settings, id, now); }
+        catch { console.error('Webhook attempt interrupted; retained for retry'); }
+      };
+
+      if (action === 'cron') {
+        requireBearer(req, 'CRON_SECRET');
+        const results = await Promise.allSettled([deps.pollGmail(store, now), deps.retryEvents(store, settings, now)]);
+        const [gmail, webhooks] = results;
+        if (gmail.status === 'fulfilled' && gmail.value.enabled) await deps.retryEvents(store, settings, now);
+        await store.maintain(now);
+        return send(results.some(result => result.status === 'rejected') ? 502 : 200, {
+          gmail: gmail.status === 'fulfilled' ? gmail.value : 'poll failed', webhooks: webhooks.status
+        });
+      }
+      if (action === 'status') {
+        requireBearer(req, 'GATEWAY_API_KEY');
+        return send(200, view(await getOrder(store, req.query.id)));
+      }
+      if (action === 'checkout') {
+        const data = payload(req);
+        if (typeof data.id !== 'string' || !idPattern.test(data.id) || !fixedEqual(data.token, checkoutToken(data.id))) {
+          throw problem(401, 'Invalid checkout token');
+        }
+        return send(200, await paymentInstructions(await getOrder(store, data.id), settings));
+      }
+      if (action === 'android') {
+        const alert = readAndroid(req, payload(req), now);
+        if (!alert) return send(200, { result: 'ignored' });
+        const result = await store.observe(alert, now);
+        await deliver(result.eventId);
+        return send(200, result);
+      }
+      if (action === 'confirm') {
+        requireBearer(req, 'GATEWAY_ADMIN_KEY');
+        const data = payload(req);
+        if (typeof data.id !== 'string' || !idPattern.test(data.id) ||
+            typeof data.reference !== 'string' || !/^\d{12}$/.test(data.reference)) {
+          throw problem(400, 'Provide a valid order ID and 12-digit UTR from Paytm or bank records');
+        }
+        const order = await store.confirm(data.id, data.reference, now);
+        await deliver(digest(order.id + ':payment.succeeded'));
+        return send(200, view(order));
+      }
+
+      requireBearer(req, 'GATEWAY_API_KEY');
+      secret('GATEWAY_SIGNING_SECRET');
+      const data = payload(req);
+      const key = req.headers['idempotency-key'];
+      if (typeof key !== 'string' || !referencePattern.test(key) || typeof data.reference !== 'string' ||
+          !referencePattern.test(data.reference) || (data.currency !== undefined && data.currency !== 'INR')) {
+        throw problem(400, 'Provide an order reference, Idempotency-Key, and INR currency');
+      }
+      const { order, created } = await store.create({ key, reference: data.reference, amount: amountPaise(data.amount), now });
+      return send(created ? 201 : 200, await paymentInstructions(order, settings));
+    } catch (error) {
+      if (!error.status) console.error('Gateway request failed', { action, name: error.name });
+      return send(error.status || 500, { error: error.status ? error.message : 'Gateway request failed' });
+    }
+  };
+}
+
+export default gateway();

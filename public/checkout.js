@@ -1,11 +1,59 @@
-const $=id=>document.getElementById(id),[id,token]=location.hash.slice(1).split('.');
-let busy=false,done=false,shown=false;
-async function call(action){const r=await fetch('/api/gateway?action='+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,token}),cache:'no-store'});const j=await r.json();if(!r.ok)throw Error(j.error||'Request failed');return j;}
-async function check(){if(busy||done)return;busy=true;try{const o=await call('status');$('amount').textContent=new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR'}).format(o.amount/100);$('reference').textContent='Order '+o.reference+' · '+o.id;$('check').hidden=false;
- if(o.status==='SUCCESS'){$('status').textContent='Payment confirmed successfully.';done=true;$('payment').hidden=true;$('check').hidden=true;}
- else if(o.status==='REVIEW'){$('status').textContent='Payment information found. Awaiting merchant confirmation.';$('payment').hidden=true;}
- else if(!o.canPay){$('status').textContent=o.status==='EXPIRED'?'Payment link expired. Contact the merchant if already paid.':'Payment is currently unavailable.';$('payment').hidden=true;}
- else{$('status').textContent='Awaiting confirmed payment';if(!shown){const p=await call('qr');if(!/^upi:\/\/pay\?/.test(p.uri)||!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(p.qr))throw Error('Invalid payment details');$('qr').src=p.qr;$('intent').href=p.uri;shown=true;}$('payment').hidden=false;}
- }catch(e){$('status').textContent=e.message;$('check').hidden=false;$('payment').hidden=true;}finally{busy=false;}}
-$('check').addEventListener('click',check);
-if(/^UPI[a-f0-9]{28}$/.test(id||'')&&/^[a-f0-9]{64}$/.test(token||'')){check();setInterval(check,16000);}else{$('amount').textContent='Invalid payment link';$('status').textContent='Ask the merchant for a valid payment link.';}
+const $ = id => document.getElementById(id);
+const [id, token] = location.hash.slice(1).split('.');
+const money = value => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' }).format(Number(value));
+let busy = false;
+let done = false;
+
+async function check() {
+  if (busy || done) return;
+  busy = true;
+  try {
+    const response = await fetch('/api/gateway?action=checkout', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id, token }),
+      cache: 'no-store'
+    });
+    const order = await response.json();
+    if (!response.ok) throw Error(order.error || 'Request failed');
+    $('amount').textContent = money(order.payableAmount);
+    $('reference').textContent = 'Order ' + order.reference + ' · Requested ' + money(order.requestedAmount);
+    $('check').hidden = false;
+    $('payment').hidden = true;
+
+    if (order.status === 'succeeded') {
+      $('status').textContent = order.verification === 'android_notification'
+        ? 'Payment matched from your merchant’s Paytm notification.'
+        : 'Payment confirmed by the merchant.';
+      $('check').hidden = true;
+      done = true;
+    } else if (order.status === 'detected') {
+      $('status').textContent = 'Payment detected. Awaiting merchant confirmation.';
+    } else if (order.status === 'expired') {
+      $('status').textContent = 'Checkout expired. If you already paid, contact the merchant.';
+    } else if (order.upiUri && /^upi:\/\/pay\?/.test(order.upiUri) &&
+        /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(order.qr)) {
+      $('qr').src = order.qr;
+      $('intent').href = order.upiUri;
+      $('payment').hidden = false;
+      $('status').textContent = 'Scan and pay the exact amount shown.';
+    } else {
+      $('status').textContent = 'Payment is currently unavailable.';
+    }
+  } catch (error) {
+    $('status').textContent = error.message;
+    $('payment').hidden = true;
+    $('check').hidden = false;
+  } finally {
+    busy = false;
+  }
+}
+
+$('check').addEventListener('click', check);
+if (/^[a-f0-9-]{36}$/.test(id || '') && /^[a-f0-9]{64}$/.test(token || '')) {
+  check();
+  const interval = setInterval(() => done ? clearInterval(interval) : check(), 8000);
+} else {
+  $('amount').textContent = 'Invalid payment link';
+  $('status').textContent = 'Ask the merchant for a valid payment link.';
+}
