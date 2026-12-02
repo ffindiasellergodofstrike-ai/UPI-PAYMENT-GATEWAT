@@ -99,6 +99,12 @@ Returns the payment fields from create, plus `customer`, excluding `qr`, `upiUri
 
 A successful order's `verification` indicates source, such as `android_notification` or `dashboard_verified`. Android confirmation is based on the merchant's signed notification and differs from a provider settlement response. Fulfil according to the evidence requirements of your storefront. Gmail may add evidence as `detected`.
 
+## Close an unpaid QR
+
+`POST /api/gateway?action=fail` closes one active pending QR before a storefront starts a replacement order. It requires the same `GATEWAY_API_KEY` bearer credential used for create and status, with JSON `{"id":"<gateway-order-id>"}`. The storefront must first check the current status. The endpoint refuses orders that are already detected or successful.
+
+Closing removes the QR from gateway checkout responses. A customer must not be instructed to pay a closed QR, including any saved image, because a transfer to it can require manual investigation.
+
 ## Public checkout
 
 `POST /api/gateway?action=checkout` accepts JSON `{"id":"<order ID>","token":"<token from checkoutUrl>"}`. The hosted page calls this endpoint automatically and refreshes order status. It returns payment and QR fields without customer contact data. A checkout token grants access to the payment display for that order. Share it only as part of the customer's checkout link.

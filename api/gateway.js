@@ -70,7 +70,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
     const dashboard = dashboardActions.includes(action);
     try {
       if (action === 'health' && req.method === 'GET') return send(200, { ok: true, paymentsEnabled: process.env.GATEWAY_V2_ENABLED === 'true' });
-      if (!dashboard && !['create', 'status', 'checkout', 'android', 'confirm', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');
+      if (!dashboard && !['create', 'status', 'checkout', 'android', 'confirm', 'fail', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');
       const read = ['cron', 'status', 'dashboard-orders'].includes(action);
       if (req.method !== (read ? 'GET' : 'POST')) throw problem(405, 'Method not allowed');
       const now = Date.now();
@@ -126,6 +126,12 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       if (action === 'status') {
         requireBearer(req, 'GATEWAY_API_KEY');
         return send(200, merchantView(await getOrder(store, req.query.id), now));
+      }
+      if (action === 'fail') {
+        requireBearer(req, 'GATEWAY_API_KEY');
+        const data = payload(req);
+        const order = await getOrder(store, data.id);
+        return send(200, view(await store.fail(order.id, now), now));
       }
       if (action === 'checkout') {
         const data = payload(req);

@@ -351,6 +351,24 @@ test('storefront creates QR, polls, opens checkout and receives signed Android o
   assert.equal((await request(handler, 'status', 'GET', { headers, id })).json.status, 'detected');
 });
 
+test('storefront can close an unpaid QR before replacing it', async () => {
+  const store = paymentStore(config, memoryDatabase());
+  const handler = gateway({
+    paymentStore: () => store, dbConfigured: () => true, readSettings: () => config, sendEvent: async () => {}
+  });
+  const headers = { authorization: 'Bearer ' + key, 'idempotency-key': 'merchant-close-qr' };
+  const created = await request(handler, 'create', 'POST', {
+    headers, body: { reference: 'CLOSE-QR', amount: '550.00' }
+  });
+  const id = created.json.id;
+  assert.equal((await request(handler, 'fail', 'POST', { body: { id } })).status, 401);
+  const closed = await request(handler, 'fail', 'POST', { headers, body: { id } });
+  assert.equal(closed.status, 200);
+  assert.equal(closed.json.status, 'failed');
+  assert.equal(closed.json.qr, undefined);
+  assert.equal((await request(handler, 'fail', 'POST', { headers, body: { id } })).json.status, 'failed');
+});
+
 test('merchant dashboard uses a private session, creates a QR, and verifies a matching UTR and amount', async () => {
   const store = paymentStore(config, memoryDatabase());
   const handler = gateway({
