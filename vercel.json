@@ -37,7 +37,7 @@
   "crons": [
     {
       "path": "/api/maintenance",
-      "schedule": "* * * * *"
+      "schedule": "17 21 * * *"
     }
   ]
 }
