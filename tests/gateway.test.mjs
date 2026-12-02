@@ -234,10 +234,11 @@ test('signed webhook is leased, retries keep same event ID and successful delive
 
 function request(handler, action, method, { body, headers = {}, id } = {}) {
   let status;
+  const responseHeaders = {};
   return handler({ method, query: { action, id }, body, headers }, {
-    setHeader() {},
+    setHeader(key, value) { responseHeaders[key] = value; },
     status(code) { status = code; return this; },
-    json(json) { return { status, json }; }
+    json(json) { return { status, json, headers: responseHeaders }; }
   });
 }
 
@@ -276,4 +277,66 @@ test('storefront creates QR, polls, opens checkout and receives signed Android o
   assert.equal(result.json.result, 'detected');
   assert.equal(sent[0], digest(id + ':payment.detected'));
   assert.equal((await request(handler, 'status', 'GET', { headers, id })).json.status, 'detected');
+});
+
+test('merchant dashboard uses a private session, creates a QR, and verifies a matching UTR and amount', async () => {
+  const store = paymentStore(config, memoryDatabase());
+  const handler = gateway({
+    paymentStore: () => store, dbConfigured: () => true, readSettings: () => config, sendEvent: async () => {}
+  });
+  const browser = { host: 'gateway.example.test', origin: 'https://gateway.example.test' };
+  const credentials = { key: 'admin-' + key };
+  assert.equal((await request(handler, 'dashboard-orders', 'GET')).status, 401);
+  assert.equal((await request(handler, 'dashboard-login', 'POST', { headers: browser, body: { key } })).status, 401);
+  assert.equal((await request(handler, 'dashboard-login', 'POST', { headers: { ...browser, origin: 'https://other.example.test' }, body: credentials })).status, 403);
+  const login = await request(handler, 'dashboard-login', 'POST', { headers: browser, body: credentials });
+  assert.equal(login.status, 200);
+  assert.match(login.headers['set-cookie'], /; Secure; HttpOnly; SameSite=Strict$/);
+  const session = { ...browser, cookie: login.headers['set-cookie'].split(';')[0] };
+  const created = await request(handler, 'dashboard-create', 'POST', {
+    headers: { ...session, 'idempotency-key': 'new-dashboard-order' }, body: { amount: '550.00', reference: 'TEST-1' }
+  });
+  assert.equal(created.status, 201);
+  assert.match(created.json.qr, /^data:image\/png;base64,/);
+  const id = created.json.id;
+  const list = await request(handler, 'dashboard-orders', 'GET', { headers: session });
+  assert.equal(list.json.orders[0].source, 'dashboard');
+  assert.equal(list.json.counts.pending, 1);
+  assert.equal((await request(handler, 'dashboard-link', 'POST', { headers: session, body: { id } })).json.checkoutUrl, created.json.checkoutUrl);
+
+  const verify = { id, reference: '111111111111', verifiedAmount: '1.00' };
+  assert.equal((await request(handler, 'dashboard-confirm', 'POST', { headers: session, body: verify })).status, 409);
+  verify.verifiedAmount = created.json.payableAmount;
+  const confirmed = await request(handler, 'dashboard-confirm', 'POST', { headers: session, body: verify });
+  assert.equal(confirmed.json.verification, 'dashboard_verified');
+  const refreshed = await request(handler, 'dashboard-orders', 'GET', { headers: session });
+  assert.equal(refreshed.json.collectedAmount, verify.verifiedAmount);
+  assert.equal(refreshed.json.orders[0].utr, verify.reference);
+  assert.equal((await request(handler, 'dashboard-fail', 'POST', { headers: session, body: { id } })).status, 409);
+  const logout = await request(handler, 'dashboard-logout', 'POST', { headers: session, body: {} });
+  assert.match(logout.headers['set-cookie'], /Max-Age=0/);
+});
+
+test('maintenance deletes expired and failed unpaid orders after retention and always keeps successful or detected records', async () => {
+  const store = paymentStore(config, memoryDatabase());
+  const oldTime = now - 12 * 86_400_000;
+  const expired = (await store.create(orderInput('expired', oldTime))).order;
+  const failed = (await store.create(orderInput('failed', oldTime))).order;
+  const succeeded = (await store.create(orderInput('succeeded', oldTime))).order;
+  const detected = (await store.create(orderInput('detected', oldTime))).order;
+  const pending = (await store.create(orderInput('pending', now))).order;
+  await store.fail(failed.id, oldTime + 180_000);
+  await store.confirm(succeeded.id, '222222222222', oldTime + 180_000);
+  await store.observe(paidAlert(detected, { occurredAt: oldTime + 180_000 }), oldTime + 180_000);
+  const late = now + 90 * 86_400_000;
+  for (const [id, event] of Object.entries(await store.outbox())) {
+    await store.event(id, () => ({ ...event, deliveredAt: oldTime + 180_000 }));
+  }
+  await store.maintain(now);
+  assert.equal(await store.get(expired.id), null);
+  assert.equal(await store.get(failed.id), null);
+  assert.equal((await store.get(pending.id)).status, 'pending');
+  await store.maintain(late);
+  assert.equal((await store.get(succeeded.id)).status, 'succeeded');
+  assert.equal((await store.get(detected.id)).status, 'detected');
 });

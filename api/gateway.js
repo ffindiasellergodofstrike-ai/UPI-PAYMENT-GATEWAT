@@ -1,6 +1,7 @@
 import QRCode from 'qrcode';
 import { androidAlert } from '../server/alerts.mjs';
 import { fixedEqual, mac, requireBearer, secret, settings as readSettings } from '../server/config.mjs';
+import { closeSession, openSession, orderList, requireSameOrigin, requireSession } from '../server/dashboard.mjs';
 import { dbConfigured } from '../server/database.mjs';
 import { pollGmail } from '../server/gmail.mjs';
 import { amountPaise, digest, paymentStore, problem, view } from '../server/payments.mjs';
@@ -8,6 +9,8 @@ import { retryEvents, sendEvent } from '../server/webhooks.mjs';
 
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const referencePattern = /^[A-Za-z0-9_.:-]{1,100}$/;
+const dashboardActions = ['dashboard-login', 'dashboard-logout', 'dashboard-orders', 'dashboard-create',
+  'dashboard-link', 'dashboard-confirm', 'dashboard-fail'];
 
 function payload(req) {
   let data = req.body;
@@ -63,14 +66,40 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
     res.setHeader('cache-control', 'no-store');
     const send = (code, data) => res.status(code).json(data);
     const action = req.query.action;
+    const dashboard = dashboardActions.includes(action);
     try {
       if (action === 'health' && req.method === 'GET') return send(200, { ok: true, paymentsEnabled: process.env.GATEWAY_V2_ENABLED === 'true' });
-      if (!['create', 'status', 'checkout', 'android', 'confirm', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');
-      if (req.method !== (action === 'cron' || action === 'status' ? 'GET' : 'POST')) throw problem(405, 'Method not allowed');
-      if (process.env.GATEWAY_V2_ENABLED !== 'true' || !deps.dbConfigured()) throw problem(503, 'Gateway setup incomplete');
+      if (!dashboard && !['create', 'status', 'checkout', 'android', 'confirm', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');
+      const read = ['cron', 'status', 'dashboard-orders'].includes(action);
+      if (req.method !== (read ? 'GET' : 'POST')) throw problem(405, 'Method not allowed');
+      const now = Date.now();
+      if (dashboard) {
+        if (!read) requireSameOrigin(req);
+        if (action === 'dashboard-login') {
+          openSession(res, payload(req).key, now);
+          return send(200, { signedIn: true });
+        }
+        if (action === 'dashboard-logout') {
+          closeSession(res);
+          return send(200, { signedIn: false });
+        }
+        requireSession(req, now);
+      }
+      const enabled = process.env.GATEWAY_V2_ENABLED === 'true';
+      if (!deps.dbConfigured() || (!enabled && !['dashboard-orders', 'cron'].includes(action))) {
+        throw problem(503, 'Gateway setup incomplete');
+      }
       const settings = deps.readSettings();
       const store = deps.paymentStore(settings);
-      const now = Date.now();
+      if (action === 'dashboard-orders') {
+        return send(200, { ...orderList(await store.orders(), req.query, now), paymentsEnabled: enabled,
+          deviceId: process.env.ANDROID_DEVICE_ID || null });
+      }
+      if (action === 'dashboard-link') return send(200, await paymentInstructions(await getOrder(store, payload(req).id), settings));
+      if (action === 'dashboard-fail') {
+        const order = await getOrder(store, payload(req).id);
+        return send(200, view(await store.fail(order.id, now), now));
+      }
       const deliver = async id => {
         try { await deps.sendEvent(store, settings, id, now); }
         catch { console.error('Webhook attempt interrupted; retained for retry'); }
@@ -78,6 +107,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
 
       if (action === 'cron') {
         requireBearer(req, 'CRON_SECRET');
+        if (!enabled) return send(200, { maintenance: 'skipped while payments are disabled' });
         const results = await Promise.allSettled([deps.pollGmail(store, now), deps.retryEvents(store, settings, now)]);
         const [gmail, webhooks] = results;
         if (gmail.status === 'fulfilled' && gmail.value.enabled) await deps.retryEvents(store, settings, now);
@@ -104,19 +134,20 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         await deliver(result.eventId);
         return send(200, result);
       }
-      if (action === 'confirm') {
-        requireBearer(req, 'GATEWAY_ADMIN_KEY');
+      if (action === 'confirm' || action === 'dashboard-confirm') {
+        if (!dashboard) requireBearer(req, 'GATEWAY_ADMIN_KEY');
         const data = payload(req);
         if (typeof data.id !== 'string' || !idPattern.test(data.id) ||
             typeof data.reference !== 'string' || !/^\d{12}$/.test(data.reference)) {
           throw problem(400, 'Provide a valid order ID and 12-digit UTR from Paytm or bank records');
         }
-        const order = await store.confirm(data.id, data.reference, now);
+        const verifiedAmount = dashboard ? amountPaise(data.verifiedAmount) : null;
+        const order = await store.confirm(data.id, data.reference, now, verifiedAmount);
         await deliver(digest(order.id + ':payment.succeeded'));
         return send(200, view(order));
       }
 
-      requireBearer(req, 'GATEWAY_API_KEY');
+      if (!dashboard) requireBearer(req, 'GATEWAY_API_KEY');
       secret('GATEWAY_SIGNING_SECRET');
       const data = payload(req);
       const key = req.headers['idempotency-key'];
@@ -124,7 +155,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
           !referencePattern.test(data.reference) || (data.currency !== undefined && data.currency !== 'INR')) {
         throw problem(400, 'Provide an order reference, Idempotency-Key, and INR currency');
       }
-      const { order, created } = await store.create({ key, reference: data.reference, amount: amountPaise(data.amount), now });
+      const { order, created } = await store.create({ key, reference: data.reference, amount: amountPaise(data.amount), now, source: dashboard ? 'dashboard' : 'api' });
       return send(created ? 201 : 200, await paymentInstructions(order, settings));
     } catch (error) {
       if (!error.status) console.error('Gateway request failed', { action, name: error.name });

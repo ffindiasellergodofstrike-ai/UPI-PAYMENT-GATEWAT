@@ -3,15 +3,138 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>UPI Gateway</title>
-  <link rel="stylesheet" href="/style.css">
+  <meta name="theme-color" content="#101728">
+  <title>UPI Gateway · Merchant dashboard</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" type="module"></script>
 </head>
 <body>
-  <main>
-    <section class="panel login">
-      <h1>UPI Gateway</h1>
-      <p>Open the secure checkout link provided by your merchant to pay or check an order.</p>
+  <section class="login" id="login" hidden>
+    <div class="login-intro">
+      <div class="brand"><span class="brand-mark">↗</span> UPI Gateway</div>
+      <h1>Manage your UPI<br>payments.</h1>
+      <p>Create payment links, review incoming orders, and connect your storefront from one workspace.</p>
+    </div>
+    <div class="login-main">
+      <form id="login-form" class="login-form">
+        <h2>Merchant sign in</h2>
+        <p>Enter the dashboard key configured in Vercel.</p>
+        <label for="admin-key">Dashboard key</label>
+        <input id="admin-key" type="password" name="key" required autocomplete="current-password">
+        <button type="submit" class="primary">Open dashboard <span aria-hidden="true">↗</span></button>
+        <p id="login-error" class="error" role="alert" hidden></p>
+      </form>
+    </div>
+  </section>
+
+  <div id="workspace" class="workspace" hidden>
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark">↗</span><span>UPI Gateway<small>Merchant workspace</small></span></div>
+      <nav aria-label="Dashboard navigation">
+        <button type="button" data-page="orders" aria-current="page"><span aria-hidden="true">▤</span> Payments</button>
+        <button type="button" data-page="developers"><span aria-hidden="true">⌘</span> Developers</button>
+        <button type="button" data-page="android"><span aria-hidden="true">◉</span> Android observer</button>
+      </nav>
+      <button id="logout" class="sign-out" type="button">Sign out</button>
+    </aside>
+    <main class="main">
+      <header class="topbar"><span>Merchant console</span><span id="gateway-state" class="pill">Connecting</span></header>
+      <div class="content">
+        <section id="orders-page">
+          <div class="page-heading">
+            <div><h1>Payments</h1><p>Create a payment link and track its status.</p></div>
+            <button type="button" id="new-link" class="primary" disabled>＋ New payment link</button>
+          </div>
+          <p id="notice" class="notice" role="status" hidden></p>
+          <div class="metrics" aria-label="Order totals">
+            <article><p>Total collected</p><strong id="collected">—</strong><small>Successful payments</small></article>
+            <article><p>Pending</p><strong id="pending-count">—</strong><small>Awaiting payment</small></article>
+            <article><p>Detected</p><strong id="detected-count">—</strong><small>Awaiting verification</small></article>
+            <article><p>Successful</p><strong id="success-count">—</strong><small>Retained in Firebase</small></article>
+          </div>
+          <section class="panel" aria-labelledby="order-heading">
+            <header class="panel-header">
+              <div><h2 id="order-heading">Orders</h2><p>Dashboard and API payments</p></div>
+              <button type="button" id="refresh" class="secondary">Refresh</button>
+            </header>
+            <form id="filters" class="filters">
+              <input name="search" type="search" maxlength="100" placeholder="Search reference, order ID or UTR" aria-label="Search orders">
+              <select name="status" aria-label="Filter by status">
+                <option value="all">All statuses</option><option value="pending">Pending</option><option value="detected">Detected</option>
+                <option value="succeeded">Successful</option><option value="expired">Expired</option><option value="failed">Failed</option>
+              </select>
+              <button type="submit" class="secondary">Search</button>
+            </form>
+            <div class="table-scroll">
+              <table><thead><tr><th>Reference</th><th>Payable</th><th>Status</th><th>Source</th><th>Created</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody id="order-rows"></tbody></table>
+            </div>
+            <p id="empty" class="empty" hidden>No orders match this view.</p>
+            <footer class="pager"><span id="page-summary">Page 1 of 1</span><div><button id="prev" type="button" class="secondary" disabled>Previous</button><button id="next" type="button" class="secondary" disabled>Next</button></div></footer>
+          </section>
+        </section>
+
+        <section id="developers-page" hidden>
+          <div class="page-heading"><div><h1>Developers</h1><p>Connect your storefront backend to the gateway.</p></div></div>
+          <div class="developer-grid">
+            <article class="panel documentation">
+              <h2>Create a payment</h2>
+              <p>Authenticate with <code>GATEWAY_API_KEY</code> on your server. Use one idempotency key per checkout attempt. Redirect the customer to the returned <code>checkoutUrl</code>.</p>
+              <pre id="api-example"></pre>
+              <button type="button" id="copy-example" class="secondary">Copy example</button>
+            </article>
+            <article class="panel documentation">
+              <h2>Check status and webhooks</h2>
+              <p>Read the order with <code>GET /api/gateway?action=status&amp;id=&lt;id&gt;</code> using the same bearer key.</p>
+              <p>For push updates, configure <code>MERCHANT_WEBHOOK_URL</code> and verify signed <code>payment.detected</code> and <code>payment.succeeded</code> events on your server.</p>
+              <a class="secondary" href="https://github.com/ffindiasellergodofstrike-ai/UPI-PAYMENT-GATEWAT#storefront-integration">Integration guide ↗</a>
+            </article>
+          </div>
+        </section>
+
+        <section id="android-page" hidden>
+          <div class="page-heading"><div><h1>Android observer</h1><p>Connect the phone that receives Paytm for Business alerts.</p></div></div>
+          <article class="panel documentation setup">
+            <h2>Observer configuration</h2>
+            <dl><dt>Gateway URL</dt><dd id="observer-origin">—</dd><dt>Device ID</dt><dd id="observer-id">—</dd></dl>
+            <ol>
+              <li>Install the <a href="https://github.com/ffindiasellergodofstrike-ai/UPI-PAYMENT-GATEWAT/blob/main/android/download/upi-gateway-observer-debug.apk">observer APK</a> on the Paytm for Business phone and open the app.</li>
+              <li>Enter the Gateway URL and Device ID above. The device ID is a label you choose.</li>
+              <li>Enter the value of <code>ANDROID_OBSERVER_SECRET</code> from Vercel. The app uses it to sign incoming alerts so the gateway can authenticate the device.</li>
+              <li>Tap <strong>Save observer configuration</strong> and grant notification access in Android settings.</li>
+            </ol>
+          </article>
+        </section>
+        <p id="toast" role="status" class="toast" hidden></p>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="modal" aria-labelledby="modal-title">
+    <header class="dialog-header"><h2 id="modal-title">Payment link</h2><button type="button" id="close-modal" class="secondary" aria-label="Close dialog">×</button></header>
+    <form id="create-form" hidden>
+      <label>Order reference<input name="reference" required maxlength="100" pattern="[A-Za-z0-9_.:\-]+" placeholder="ORD-1001"></label>
+      <label>Requested amount (INR)<input name="amount" required inputmode="decimal" placeholder="550.00"></label>
+      <p class="hint">A unique paise amount is reserved for this checkout. The link expires in 15 minutes.</p>
+      <button type="submit" class="primary">Create payment link</button>
+    </form>
+    <section id="link-result" hidden>
+      <div class="qr-layout"><img id="qr" width="144" height="144" alt="Payment QR code"><div><p>Payable amount</p><strong id="link-amount"></strong><p id="link-expiry" class="hint"></p></div></div>
+      <label>Checkout URL<input id="checkout-url" type="url" readonly></label>
+      <div class="dialog-actions"><button type="button" id="copy-link" class="secondary">Copy link</button><a id="open-checkout" class="primary" target="_blank" rel="noopener">Open checkout ↗</a></div>
     </section>
-  </main>
+    <form id="verify-form" hidden>
+      <p id="verify-context"></p>
+      <label>Amount received in Paytm (INR)<input name="verifiedAmount" required inputmode="decimal" placeholder="550.30"></label>
+      <label>Paytm / bank UTR<input name="reference" required inputmode="numeric" pattern="[0-9]{12}" maxlength="12" placeholder="12-digit UTR"></label>
+      <p class="hint">Use the amount and UTR from your Paytm Business transaction record.</p>
+      <button type="submit" class="primary">Verify payment</button>
+    </form>
+    <form id="fail-form" hidden>
+      <p id="fail-context"></p>
+      <p class="hint">The link stops accepting payments. You can still verify an actual transfer from its UTR.</p>
+      <button type="submit" class="danger">Mark failed</button>
+    </form>
+    <p id="modal-error" class="error" role="alert" hidden></p>
+  </dialog>
 </body>
 </html>

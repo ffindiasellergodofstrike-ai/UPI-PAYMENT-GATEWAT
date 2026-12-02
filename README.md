@@ -8,6 +8,12 @@ Use Node.js 24. The checked-in Vercel cron runs once a day at 21:17 UTC (02:47 I
 
 Set `PAYTM_UPI_ID` to the verified receiving VPA for your Paytm for Business account and `PAYTM_PAYEE_NAME` to the displayed merchant name. Check that the generated UPI QR resolves to the expected recipient and that an actual test payment to it appears in the Paytm for Business app. Generate separate random secrets, at least 32 characters, for the API, admin, checkout signing, Android, webhook and cron keys. Set `GATEWAY_V2_ENABLED=true` when configuration is ready. The previous API contract is replaced.
 
+## Merchant dashboard
+
+Open the gateway URL and sign in with `GATEWAY_ADMIN_KEY` from your Vercel Production environment. Create a payment link and share its checkout URL or QR from the Payments tab. Both dashboard and API orders appear here. Use **Verify** after finding the transaction in Paytm for Business or the bank record. Enter the exact amount and UTR. The dashboard never exposes the API or Android secrets. The **Developers** tab shows how to integrate order creation, status polling and webhooks.
+
+Pending payment links expire after 15 minutes. The maintenance job deletes unpaid expired and manually failed orders after seven days. Successful orders and records awaiting payment verification remain in Firebase. Paid records written by earlier versions under other database paths are unaffected. The live dashboard shows orders from this gateway's `checkoutV2` subtree.
+
 ## Storefront integration
 
 Keep API credentials on website A's server. Set `MERCHANT_WEBHOOK_URL` to A's HTTPS webhook endpoint. The endpoint is fixed in configuration.
@@ -31,7 +37,7 @@ On A, verify the signature against the **raw** body in constant time, reject tim
 
 ## Android observer
 
-Download the [test APK](android/download/upi-gateway-observer-debug.apk), or build the `android/` project using Android Studio with JDK 17+ and Android SDK 35 or Gradle 8.11.1 with `gradle :app:assembleDebug` from `android/`. Install it on the same Android phone that receives Paytm for Business notifications. Enter the gateway HTTPS origin, `ANDROID_DEVICE_ID`, and `ANDROID_OBSERVER_SECRET`. Grant notification access. Use an automatic date and time setting. Android may defer background jobs and notifications while the phone is offline or battery-restricted. The observer retries queued deliveries and keeps its signing key in Android Keystore. The receiver only accepts Paytm for Business alerts, and raw notification text is not retained in Firebase. The observer supports one configured device.
+Download the [test APK](android/download/upi-gateway-observer-debug.apk), or build the `android/` project using Android Studio with JDK 17+ and Android SDK 35 or Gradle 8.11.1 with `gradle :app:assembleDebug` from `android/`. Install it on the same Android phone that receives Paytm for Business notifications. Enter the gateway HTTPS origin, `ANDROID_DEVICE_ID`, and `ANDROID_OBSERVER_SECRET` in the app's setup screen after installing it. For example, `paytm-phone-1` is a merchant-chosen label, and the signing secret authenticates the phone's messages. The production gateway and the phone must have the same values. Grant notification access. Use an automatic date and time setting. Android may defer background jobs and notifications while the phone is offline or battery-restricted. The observer retries queued deliveries and keeps its signing key in Android Keystore. The receiver only accepts Paytm for Business alerts, and raw notification text is not retained in Firebase. The observer supports one configured device.
 
 ## Gmail observer
 

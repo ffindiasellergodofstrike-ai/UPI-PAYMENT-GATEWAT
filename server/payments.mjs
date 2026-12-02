@@ -4,6 +4,7 @@ import { get, transaction } from './database.mjs';
 const ROOT = 'checkoutV2';
 const DAY = 86_400_000;
 const WINDOW = 15 * 60_000;
+const UNPAID_RETENTION = 7 * DAY;
 export const digest = value => createHash('sha256').update(value).digest('hex');
 export const money = paise => (paise / 100).toFixed(2);
 export const problem = (status, message) => Object.assign(new Error(message), { status });
@@ -55,7 +56,7 @@ export function reserve(state, input) {
   const expiresAt = input.now + WINDOW;
   state.orders[input.id] = {
     id: input.id, reference: input.reference, requestedPaise: input.amount, payablePaise: payable,
-    createdAt: input.now, expiresAt, status: 'pending', account: input.account
+    createdAt: input.now, expiresAt, status: 'pending', account: input.account, source: input.source ?? 'api'
   };
   state.slots[payable] = { id: input.id, releaseAt: expiresAt + DAY };
   state.idempotency[input.key] = { id: input.id, fingerprint: input.fingerprint };
@@ -79,6 +80,21 @@ export function paymentStore(settings, db = { get, transaction }) {
     },
     get(id) { return db.get(ROOT + '/orders/' + id); },
     snapshot() { return db.get(ROOT); },
+    orders() { return db.get(ROOT + '/orders'); },
+    async fail(id, now = Date.now()) {
+      const result = await db.transaction(ROOT, existing => {
+        const state = initialize(existing);
+        const order = state.orders[id];
+        if (!order) throw problem(404, 'Order not found');
+        if (order.account !== settings.account) throw problem(409, 'Order belongs to a different receiving account');
+        if (order.status === 'failed') return;
+        if (order.status !== 'pending') throw problem(409, 'Only an unpaid order can be marked failed');
+        order.status = 'failed';
+        order.failedAt = now;
+        return state;
+      });
+      return result.value.orders[id];
+    },
     async observe(alert, now = Date.now()) {
       const [result] = await this.observeBatch([{ source: alert.source, eventId: alert.eventId, evidence: alert }], now);
       return result;
@@ -99,13 +115,16 @@ export function paymentStore(settings, db = { get, transaction }) {
       });
       return keys.map(key => result.value.alerts[key]);
     },
-    async confirm(id, reference, now = Date.now()) {
+    async confirm(id, reference, now = Date.now(), verifiedAmount = null) {
       const key = digest(reference);
       const result = await db.transaction(ROOT, existing => {
         const state = initialize(existing);
         const order = state.orders[id];
         if (!order) throw problem(404, 'Order not found');
         if (order.account !== settings.account) throw problem(409, 'Order belongs to a different receiving account');
+        if (verifiedAmount !== null && verifiedAmount !== order.payablePaise) {
+          throw problem(409, 'The verified amount does not match this order');
+        }
         if (order.status === 'succeeded') {
           if (order.confirmedReference && order.confirmedReference !== reference) throw problem(409, 'Order already confirmed');
           if (order.confirmedReference) return;
@@ -136,7 +155,11 @@ export function paymentStore(settings, db = { get, transaction }) {
         remove(state.slots, slot => slot.releaseAt <= now);
         remove(state.outbox, event => (event.deliveredAt || event.failedAt || Infinity) < now - 30 * DAY);
         const protectedOrders = new Set(Object.values(state.outbox).map(event => event.body.payment.id));
-        remove(state.orders, order => order.expiresAt < now - 30 * DAY && !protectedOrders.has(order.id));
+        remove(state.orders, order =>
+          (order.status === 'pending' || order.status === 'failed') &&
+          Math.max(order.expiresAt, order.failedAt ?? 0) < now - UNPAID_RETENTION &&
+          !protectedOrders.has(order.id)
+        );
         remove(state.idempotency, request => !state.orders[request.id]);
         // Transaction references are retained to prevent reuse after order retention.
         return changed ? state : undefined;

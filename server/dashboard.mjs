@@ -1,0 +1,72 @@
+import { randomBytes } from 'node:crypto';
+import { fixedEqual, mac, secret } from './config.mjs';
+import { money, problem, view } from './payments.mjs';
+
+const COOKIE = '__Host-upi_merchant';
+const SESSION_SECONDS = 2 * 60 * 60;
+
+export function requireSameOrigin(req) {
+  const host = req.headers.host;
+  if (typeof host !== 'string' || req.headers.origin !== 'https://' + host) {
+    throw problem(403, 'Use the merchant dashboard on the gateway domain');
+  }
+}
+
+export function openSession(res, key, now) {
+  if (!fixedEqual(key, secret('GATEWAY_ADMIN_KEY'))) throw problem(401, 'Incorrect dashboard key');
+  const value = String(Math.floor(now / 1000) + SESSION_SECONDS) + '.' + randomBytes(16).toString('hex');
+  setCookie(res, value + '.' + mac(secret('GATEWAY_ADMIN_KEY'), 'dashboard:' + value), SESSION_SECONDS);
+}
+
+export function closeSession(res) {
+  setCookie(res, '', 0);
+}
+
+function setCookie(res, value, seconds) {
+  res.setHeader('set-cookie', COOKIE + '=' + value + '; Path=/; Max-Age=' + seconds + '; Secure; HttpOnly; SameSite=Strict');
+}
+
+export function requireSession(req, now = Date.now()) {
+  const key = secret('GATEWAY_ADMIN_KEY');
+  const cookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : '';
+  const token = cookie.split(';').map(value => value.trim()).find(value => value.startsWith(COOKIE + '='));
+  const raw = token?.slice(COOKIE.length + 1);
+  const [expires, nonce, signature] = raw?.split('.') ?? [];
+  const current = Math.floor(now / 1000);
+  if (!raw || !/^\d{10}\.[a-f0-9]{32}\.[a-f0-9]{64}$/.test(raw) ||
+      Number(expires) <= current || Number(expires) > current + SESSION_SECONDS ||
+      !fixedEqual(signature, mac(key, 'dashboard:' + expires + '.' + nonce))) {
+    throw problem(401, 'Sign in to the merchant dashboard');
+  }
+}
+
+export function orderList(orders, query, now) {
+  const validStatuses = ['all', 'pending', 'detected', 'succeeded', 'expired', 'failed'];
+  const status = query.status ?? 'all';
+  const page = Number(query.page ?? 1);
+  const search = query.search ?? '';
+  if (!validStatuses.includes(status) || !Number.isSafeInteger(page) || page < 1 ||
+      typeof search !== 'string' || search.length > 100) throw problem(400, 'Invalid order filter');
+  const records = Object.values(orders ?? {});
+  const collectedPaise = records.reduce((total, order) =>
+    total + (order.status === 'succeeded' ? order.payablePaise : 0), 0);
+  const all = records.map(order => ({
+    ...view(order, now), source: order.source ?? 'api',
+    utr: order.confirmedReference ?? order.observedReference ?? null
+  })).sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+  const counts = Object.fromEntries(validStatuses.map(key => [key, 0]));
+  const needle = search.trim().toLowerCase();
+  const filtered = all.filter(order => {
+    counts[order.status]++;
+    return (status === 'all' || order.status === status) &&
+      [order.id, order.reference, order.utr].some(value => value?.toLowerCase().includes(needle));
+  });
+  counts.all = all.length;
+  const pageSize = 15;
+  const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const current = Math.min(page, pages);
+  return {
+    orders: filtered.slice((current - 1) * pageSize, current * pageSize),
+    counts, collectedAmount: money(collectedPaise), page: current, pages
+  };
+}
