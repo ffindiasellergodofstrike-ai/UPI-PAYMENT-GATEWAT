@@ -52,7 +52,10 @@ export function orderList(orders, query, now) {
     total + (order.status === 'succeeded' ? order.payablePaise : 0), 0);
   const all = records.map(order => ({
     ...view(order, now), source: order.source ?? 'api',
-    utr: order.confirmedReference ?? order.observedReference ?? null
+    utr: order.confirmedReference ?? order.observedReference ?? null,
+    reviewReason: order.reviewReason ?? null,
+    legacyAndroidMatch: order.status === 'detected' && order.matchUntil === undefined &&
+      order.verification === 'android_notification'
   })).sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
   const counts = Object.fromEntries(validStatuses.map(key => [key, 0]));
   const needle = search.trim().toLowerCase();

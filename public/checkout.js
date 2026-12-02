@@ -3,6 +3,19 @@ const [id, token] = location.hash.slice(1).split('.');
 const money = value => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' }).format(Number(value));
 let busy = false;
 let done = false;
+let current;
+
+function updateTimer() {
+  if (!current || current.status !== 'pending') return;
+  const seconds = Math.max(0, Math.ceil((current.expiresAt - Date.now()) / 1000));
+  const remaining = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
+  $('qr-timer').textContent = 'QR expires in ' + remaining;
+  if (seconds === 0) {
+    $('payment').hidden = true;
+    $('intent').removeAttribute('href');
+    $('status').textContent = 'QR expired. If you already paid, we are still checking for your payment.';
+  }
+}
 
 async function check() {
   if (busy || done) return;
@@ -16,6 +29,7 @@ async function check() {
     });
     const order = await response.json();
     if (!response.ok) throw Error(order.error || 'Request failed');
+    current = order;
     $('amount').textContent = money(order.payableAmount);
     $('reference').textContent = 'Order ' + order.reference + ' · Requested ' + money(order.requestedAmount);
     $('check').hidden = false;
@@ -30,17 +44,21 @@ async function check() {
     } else if (order.status === 'detected') {
       $('status').textContent = 'Payment detected. Awaiting merchant confirmation.';
     } else if (order.status === 'expired') {
-      $('status').textContent = 'Checkout expired. If you already paid, contact the merchant.';
+      $('status').textContent = Date.now() < order.matchUntil
+        ? 'QR expired. If you already paid, we are still checking for your payment.'
+        : 'Checkout expired. If you already paid, contact the merchant with your receipt.';
     } else if (order.upiUri && /^upi:\/\/pay\?/.test(order.upiUri) &&
         /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(order.qr)) {
       $('qr').src = order.qr;
       $('intent').href = order.upiUri;
       $('payment').hidden = false;
       $('status').textContent = 'Scan and pay the exact amount shown.';
+      updateTimer();
     } else {
       $('status').textContent = 'Payment is currently unavailable.';
     }
   } catch (error) {
+    current = null;
     $('status').textContent = error.message;
     $('payment').hidden = true;
     $('check').hidden = false;
@@ -52,6 +70,7 @@ async function check() {
 $('check').addEventListener('click', check);
 if (/^[a-f0-9-]{36}$/.test(id || '') && /^[a-f0-9]{64}$/.test(token || '')) {
   check();
+  const ticker = setInterval(() => done ? clearInterval(ticker) : updateTimer(), 1000);
   const interval = setInterval(() => done ? clearInterval(interval) : check(), 8000);
 } else {
   $('amount').textContent = 'Invalid payment link';

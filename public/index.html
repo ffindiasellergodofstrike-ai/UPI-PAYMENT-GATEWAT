@@ -114,7 +114,7 @@
     <form id="create-form" hidden>
       <label>Order reference<input name="reference" required maxlength="100" pattern="[A-Za-z0-9_.:\-]+" placeholder="ORD-1001"></label>
       <label>Requested amount (INR)<input name="amount" required inputmode="decimal" placeholder="550.00"></label>
-      <p class="hint">A unique paise amount is reserved for this checkout. The link expires in 15 minutes.</p>
+      <p class="hint">The QR is available for four minutes. The amount stays reserved for 15 minutes for late payments.</p>
       <button type="submit" class="primary">Create payment link</button>
     </form>
     <section id="link-result" hidden>

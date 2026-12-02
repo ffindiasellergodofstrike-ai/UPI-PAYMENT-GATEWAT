@@ -10,7 +10,7 @@ import { retryEvents, sendEvent } from '../server/webhooks.mjs';
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const referencePattern = /^[A-Za-z0-9_.:-]{1,100}$/;
 const dashboardActions = ['dashboard-login', 'dashboard-logout', 'dashboard-orders', 'dashboard-create',
-  'dashboard-link', 'dashboard-confirm', 'dashboard-fail'];
+  'dashboard-link', 'dashboard-confirm', 'dashboard-fail', 'dashboard-recheck'];
 
 function payload(req) {
   let data = req.body;
@@ -105,6 +105,12 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         catch { console.error('Webhook attempt interrupted; retained for retry'); }
       };
 
+      if (action === 'dashboard-recheck') {
+        const { id } = await getOrder(store, payload(req).id);
+        const order = await store.recheckLegacyAndroid(id, now);
+        await deliver(digest(order.id + ':payment.succeeded'));
+        return send(200, view(order, now));
+      }
       if (action === 'cron') {
         requireBearer(req, 'CRON_SECRET');
         if (!enabled) return send(200, { maintenance: 'skipped while payments are disabled' });

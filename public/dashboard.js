@@ -68,7 +68,8 @@ function orderRow(order) {
   row.insertCell().textContent = currency.format(order.payableAmount);
   const badge = document.createElement('span');
   badge.className = 'pill status-' + order.status;
-  badge.textContent = statusLabels[order.status];
+  badge.textContent = order.reviewReason === 'reused_amount' ? 'Review needed' : statusLabels[order.status];
+  if (order.reviewReason === 'reused_amount') badge.title = 'A credit matched a previously issued amount without a checkout reference';
   row.insertCell().append(badge);
   row.insertCell().textContent = order.source === 'dashboard' ? 'Dashboard' : 'API';
   row.insertCell().textContent = time.format(order.createdAt);
@@ -77,6 +78,15 @@ function orderRow(order) {
     actions.append(button('Link', async () => {
       try { showLink(await request('dashboard-link', { data: { id: order.id } })); }
       catch (error) { toast(error.message); }
+    }));
+  }
+  if (state.enabled && order.legacyAndroidMatch) {
+    actions.append(button('Recheck Android', async () => {
+      try {
+        await request('dashboard-recheck', { data: { id: order.id } });
+        toast('Android payment confirmed');
+        void refresh();
+      } catch (error) { toast(error.message); }
     }));
   }
   if (state.enabled && order.verification !== 'dashboard_verified') {
@@ -141,7 +151,7 @@ function showLink(order) {
   if (checkout.protocol !== 'https:') throw new Error('Invalid checkout address');
   $('qr').src = order.qr;
   $('link-amount').textContent = currency.format(order.payableAmount);
-  $('link-expiry').textContent = 'Expires ' + time.format(order.expiresAt) + ' IST';
+  $('link-expiry').textContent = 'QR expires ' + time.format(order.expiresAt) + ' IST';
   $('checkout-url').value = checkout.href;
   $('open-checkout').href = checkout.href;
   openModal('Payment link ready', 'link-result');

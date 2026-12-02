@@ -3,7 +3,8 @@ import { get, transaction } from './database.mjs';
 
 const ROOT = 'checkoutV2';
 const DAY = 86_400_000;
-const WINDOW = 15 * 60_000;
+const QR_WINDOW = 4 * 60_000;
+const RESERVATION_WINDOW = 15 * 60_000;
 const UNPAID_RETENTION = 7 * DAY;
 export const digest = value => createHash('sha256').update(value).digest('hex');
 export const money = paise => (paise / 100).toFixed(2);
@@ -19,18 +20,33 @@ export function amountPaise(value) {
   return result;
 }
 
+function matchUntil(order) {
+  return order.matchUntil ?? order.expiresAt;
+}
+
+function releaseAt(state, slot) {
+  const order = state.orders[slot.id];
+  return order ? matchUntil(order) : slot.releaseAt;
+}
+
+function usedBefore(state, order) {
+  return Object.values(state.orders).some(previous => previous.account === order.account &&
+    previous.payablePaise === order.payablePaise && previous.createdAt < order.createdAt);
+}
+
 export function view(order, now = Date.now()) {
-  const { id, reference, requestedPaise, payablePaise, createdAt, expiresAt, verification } = order;
+  const { id, reference, requestedPaise, payablePaise, createdAt, verification } = order;
+  const expiresAt = Math.min(order.expiresAt, createdAt + QR_WINDOW);
   return {
     id, reference, requestedAmount: money(requestedPaise), payableAmount: money(payablePaise),
-    currency: 'INR', createdAt, expiresAt, verification: verification ?? null,
+    currency: 'INR', createdAt, expiresAt, matchUntil: matchUntil(order), verification: verification ?? null,
     status: order.status === 'pending' && now >= expiresAt ? 'expired' : order.status
   };
 }
 
 function initialize(state) {
   state ??= {};
-  for (const key of ['orders', 'idempotency', 'slots', 'alerts', 'references', 'outbox']) state[key] ??= {};
+  for (const key of ['orders', 'idempotency', 'slots', 'alerts', 'references', 'outbox', 'usedAmounts']) state[key] ??= {};
   return state;
 }
 
@@ -44,21 +60,32 @@ export function reserve(state, input) {
   const base = Math.floor(input.amount / 100) * 100;
   const minimumOffset = Math.max(1, input.amount - base);
   let payable;
+  let previouslyUsed;
+  const history = state.usedAmounts[input.account] ??= {};
+  const existing = new Set(Object.values(state.orders).filter(order => order.account === input.account)
+    .map(order => order.payablePaise));
   for (let i = 0; i <= 99 - minimumOffset; i++) {
     const offset = minimumOffset + (input.start + i) % (100 - minimumOffset);
     const amount = base + offset;
-    if (!state.slots[amount] || state.slots[amount].releaseAt <= input.now) {
+    const slot = state.slots[amount];
+    if (slot && releaseAt(state, slot) > input.now) continue;
+    if (!history[amount] && !existing.has(amount)) {
       payable = amount;
       break;
     }
+    previouslyUsed ??= amount;
   }
+  payable ??= previouslyUsed;
   if (!payable) throw problem(409, 'All amounts for this rupee value are reserved. Try again later.');
-  const expiresAt = input.now + WINDOW;
+  const expiresAt = input.now + QR_WINDOW;
+  const reservedUntil = input.now + RESERVATION_WINDOW;
   state.orders[input.id] = {
     id: input.id, reference: input.reference, requestedPaise: input.amount, payablePaise: payable,
-    createdAt: input.now, expiresAt, status: 'pending', account: input.account, source: input.source ?? 'api'
+    createdAt: input.now, expiresAt, matchUntil: reservedUntil, amountReused: payable === previouslyUsed,
+    status: 'pending', account: input.account, source: input.source ?? 'api'
   };
-  state.slots[payable] = { id: input.id, releaseAt: expiresAt + DAY };
+  history[payable] = true;
+  state.slots[payable] = { id: input.id, releaseAt: reservedUntil };
   state.idempotency[input.key] = { id: input.id, fingerprint: input.fingerprint };
   return { state, id: input.id, created: true };
 }
@@ -139,6 +166,23 @@ export function paymentStore(settings, db = { get, transaction }) {
       });
       return result.value.orders[id];
     },
+    async recheckLegacyAndroid(id, now = Date.now()) {
+      const result = await db.transaction(ROOT, existing => {
+        const state = initialize(existing);
+        const order = state.orders[id];
+        if (!order) throw problem(404, 'Order not found');
+        if (order.account !== settings.account) throw problem(409, 'Order belongs to a different receiving account');
+        if (order.status === 'succeeded') return;
+        const evidence = Object.values(state.alerts).some(alert => alert.result === 'detected' && alert.orderId === id);
+        if (!settings.autoConfirm || order.status !== 'detected' || order.verification !== 'android_notification' ||
+            order.matchUntil !== undefined || !evidence || usedBefore(state, order)) {
+          throw problem(409, 'No unambiguous Android match is available for this order');
+        }
+        advance(state, order, 'succeeded', 'android_notification', now, settings);
+        return state;
+      });
+      return result.value.orders[id];
+    },
     async maintain(now = Date.now()) {
       return db.transaction(ROOT, existing => {
         if (!existing) return;
@@ -152,14 +196,17 @@ export function paymentStore(settings, db = { get, transaction }) {
           }
         };
         remove(state.alerts, event => event.at < now - 2 * DAY);
-        remove(state.slots, slot => slot.releaseAt <= now);
+        remove(state.slots, slot => releaseAt(state, slot) <= now);
         remove(state.outbox, event => (event.deliveredAt || event.failedAt || Infinity) < now - 30 * DAY);
         const protectedOrders = new Set(Object.values(state.outbox).map(event => event.body.payment.id));
-        remove(state.orders, order =>
-          (order.status === 'pending' || order.status === 'failed') &&
-          Math.max(order.expiresAt, order.failedAt ?? 0) < now - UNPAID_RETENTION &&
-          !protectedOrders.has(order.id)
-        );
+        remove(state.orders, order => {
+          if ((order.status !== 'pending' && order.status !== 'failed') ||
+              Math.max(matchUntil(order), order.failedAt ?? 0) >= now - UNPAID_RETENTION ||
+              protectedOrders.has(order.id)) return false;
+          const history = state.usedAmounts[order.account] ??= {};
+          history[order.payablePaise] = true;
+          return true;
+        });
         remove(state.idempotency, request => !state.orders[request.id]);
         // Transaction references are retained to prevent reuse after order retention.
         return changed ? state : undefined;
@@ -171,20 +218,28 @@ export function paymentStore(settings, db = { get, transaction }) {
 }
 
 function applyAlert(state, alert, settings, now) {
-  const slot = state.slots[alert.amountPaise];
-  const order = slot && state.orders[slot.id];
-  const end = alert.occurredAt + (alert.precisionMs || 1) - 1;
-  if (!order || order.account !== settings.account || !Number.isSafeInteger(alert.occurredAt) ||
-      alert.occurredAt < now - DAY || end > now + 60_000 ||
-      alert.occurredAt < order.createdAt || end >= order.expiresAt ||
-      (alert.earliestAt != null && alert.earliestAt < order.createdAt)) {
+  const start = alert.occurredAt;
+  const end = start + (alert.precisionMs || 1) - 1;
+  if (!Number.isSafeInteger(start) || start < now - DAY || end > now + 60_000) {
     return { result: 'unmatched' };
   }
+  const candidates = Object.values(state.orders).filter(order =>
+    order.account === settings.account && order.payablePaise === alert.amountPaise &&
+    start < matchUntil(order) && end >= order.createdAt && (!alert.orderId || order.id === alert.orderId)
+  );
+  if (candidates.length !== 1) return { result: candidates.length ? 'ambiguous' : 'unmatched' };
+  const [order] = candidates;
   const referenceKey = alert.reference && digest(alert.reference);
   if ((referenceKey && state.references[referenceKey] && state.references[referenceKey].id !== order.id) ||
       (alert.reference && order.observedReference && alert.reference !== order.observedReference) ||
       (alert.reference && order.confirmedReference && alert.reference !== order.confirmedReference)) {
     return { result: 'conflict', orderId: order.id };
+  }
+  // A saved QR can still be paid after its amount has been issued again.
+  if (!alert.orderId && (order.amountReused ?? usedBefore(state, order))) {
+    if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
+    order.reviewReason = 'reused_amount';
+    return { result: 'ambiguous', orderId: order.id };
   }
   if (alert.reference) {
     state.references[referenceKey] = { id: order.id, at: now };
@@ -192,7 +247,8 @@ function applyAlert(state, alert, settings, now) {
   }
   order.sources = { ...order.sources, [alert.source]: true };
   if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
-  if (alert.source === 'android' && settings.autoConfirm && alert.precisionMs === 1 && !alert.postTimeOnly) {
+  order.alertTimeSource = alert.postTimeOnly ? 'notification_time' : 'payment_time';
+  if (alert.source === 'android' && settings.autoConfirm) {
     const eventId = advance(state, order, 'succeeded', 'android_notification', now, settings);
     return { result: 'succeeded', orderId: order.id, eventId };
   }
@@ -204,6 +260,7 @@ function applyAlert(state, alert, settings, now) {
 function advance(state, order, status, verification, now, settings, emit = true) {
   order.status = status;
   order.verification = verification;
+  delete order.reviewReason;
   if (!emit || !settings.webhookUrl) return null;
   const type = 'payment.' + status;
   const id = digest(order.id + ':' + type);

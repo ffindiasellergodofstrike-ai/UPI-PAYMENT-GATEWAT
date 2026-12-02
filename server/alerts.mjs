@@ -19,6 +19,12 @@ function reference(text) {
   return text.match(/\b(?:UTR|RRN|UPI\s*(?:ref(?:erence)?|transaction\s*id))\s*(?:no\.?\s*)?[:#-]?\s*(\d{12})\b/i)?.[1] ?? null;
 }
 
+function checkoutReference(text) {
+  const matches = new Set([...text.matchAll(/\bOrder\s+([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b/gi)]
+    .map(match => match[1].toLowerCase()));
+  return matches.size === 1 ? [...matches][0] : null;
+}
+
 function paytmTime(text) {
   const parsed = text.match(/\breceived\s+on\s+(\d{1,2})\s+([a-z]{3})\s+(\d{4})\s+(\d{1,2}):(\d{2})\s*(AM|PM)\b/i);
   if (!parsed) return null;
@@ -39,8 +45,8 @@ export function androidAlert(input, device) {
   const refined = time !== null && input.postedAt >= time && input.postedAt < time + 60_000;
   return {
     source: 'android', eventId: device + ':' + input.id, amountPaise: amount, reference: reference(text),
-    occurredAt: refined || time === null ? input.postedAt : time,
-    earliestAt: time ?? undefined, precisionMs: refined || time === null ? 1 : 60_000, postTimeOnly: time === null
+    orderId: checkoutReference(text), occurredAt: refined || time === null ? input.postedAt : time,
+    precisionMs: refined || time === null ? 1 : 60_000, postTimeOnly: time === null
   };
 }
 
@@ -71,5 +77,5 @@ export function gmailAlert(message, allowedSenders) {
   const explicitTime = paytmTime(text);
   const occurredAt = explicitTime ?? receivedAt;
   if (!amount || !utr || !Number.isSafeInteger(receivedAt) || occurredAt > receivedAt + 60_000 || !/^[\w-]+$/.test(message.id ?? '')) return null;
-  return { source: 'gmail', eventId: message.id, amountPaise: amount, reference: utr, occurredAt, precisionMs: explicitTime === null ? 1 : 60_000 };
+  return { source: 'gmail', eventId: message.id, amountPaise: amount, reference: utr, orderId: checkoutReference(text), occurredAt, precisionMs: explicitTime === null ? 1 : 60_000 };
 }
