@@ -3,8 +3,7 @@ import { get, transaction } from './database.mjs';
 
 const ROOT = 'checkoutV2';
 const DAY = 86_400_000;
-const QR_WINDOW = 4 * 60_000;
-const RESERVATION_WINDOW = 15 * 60_000;
+const CHECKOUT_WINDOW = 5 * 60_000;
 const UNPAID_RETENTION = 7 * DAY;
 export const digest = value => createHash('sha256').update(value).digest('hex');
 export const money = paise => (paise / 100).toFixed(2);
@@ -35,13 +34,17 @@ function usedBefore(state, order) {
 }
 
 export function view(order, now = Date.now()) {
-  const { id, reference, requestedPaise, payablePaise, createdAt, verification } = order;
-  const expiresAt = Math.min(order.expiresAt, createdAt + QR_WINDOW);
+  const { id, reference, requestedPaise, payablePaise, createdAt, expiresAt, verification } = order;
   return {
     id, reference, requestedAmount: money(requestedPaise), payableAmount: money(payablePaise),
-    currency: 'INR', createdAt, expiresAt, matchUntil: matchUntil(order), verification: verification ?? null,
+    currency: 'INR', createdAt, expiresAt, matchUntil: matchUntil(order),
+    verification: verification ?? null, succeededAt: order.succeededAt ?? null,
     status: order.status === 'pending' && now >= expiresAt ? 'expired' : order.status
   };
+}
+
+export function merchantView(order, now = Date.now()) {
+  return { ...view(order, now), customer: order.customer ?? null };
 }
 
 function initialize(state) {
@@ -77,15 +80,15 @@ export function reserve(state, input) {
   }
   payable ??= previouslyUsed;
   if (!payable) throw problem(409, 'All amounts for this rupee value are reserved. Try again later.');
-  const expiresAt = input.now + QR_WINDOW;
-  const reservedUntil = input.now + RESERVATION_WINDOW;
+  const expiresAt = input.now + CHECKOUT_WINDOW;
   state.orders[input.id] = {
     id: input.id, reference: input.reference, requestedPaise: input.amount, payablePaise: payable,
-    createdAt: input.now, expiresAt, matchUntil: reservedUntil, amountReused: payable === previouslyUsed,
-    status: 'pending', account: input.account, source: input.source ?? 'api'
+    createdAt: input.now, expiresAt, matchUntil: expiresAt, amountReused: payable === previouslyUsed,
+    status: 'pending', account: input.account, source: input.source ?? 'api',
+    ...(input.customer && { customer: input.customer })
   };
   history[payable] = true;
-  state.slots[payable] = { id: input.id, releaseAt: reservedUntil };
+  state.slots[payable] = { id: input.id, releaseAt: expiresAt };
   state.idempotency[input.key] = { id: input.id, fingerprint: input.fingerprint };
   return { state, id: input.id, created: true };
 }
@@ -93,9 +96,11 @@ export function reserve(state, input) {
 export function paymentStore(settings, db = { get, transaction }) {
   return {
     async create(input) {
+      const identity = [input.amount, input.reference];
+      if (input.customer) identity.push(input.customer);
       const candidate = {
         ...input, id: randomUUID(), account: settings.account,
-        fingerprint: digest(JSON.stringify([input.amount, input.reference])),
+        fingerprint: digest(JSON.stringify(identity)),
         key: digest(input.key), start: randomInt(99)
       };
       const result = await db.transaction(ROOT, state => {
@@ -235,10 +240,12 @@ function applyAlert(state, alert, settings, now) {
       (alert.reference && order.confirmedReference && alert.reference !== order.confirmedReference)) {
     return { result: 'conflict', orderId: order.id };
   }
-  // A saved QR can still be paid after its amount has been issued again.
-  if (!alert.orderId && (order.amountReused ?? usedBefore(state, order))) {
+  // Rounded times can straddle either end of the reservation.
+  const outsideWindow = (alert.earliestAt ?? start) < order.createdAt || end >= matchUntil(order);
+  const reusedWithoutReference = !alert.orderId && (order.amountReused ?? usedBefore(state, order));
+  if (outsideWindow || reusedWithoutReference) {
     if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
-    order.reviewReason = 'reused_amount';
+    order.reviewReason = outsideWindow ? 'reservation_boundary' : 'reused_amount';
     return { result: 'ambiguous', orderId: order.id };
   }
   if (alert.reference) {
@@ -258,6 +265,7 @@ function applyAlert(state, alert, settings, now) {
 }
 
 function advance(state, order, status, verification, now, settings, emit = true) {
+  if (status === 'succeeded' && order.status !== 'succeeded') order.succeededAt = now;
   order.status = status;
   order.verification = verification;
   delete order.reviewReason;

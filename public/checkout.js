@@ -13,7 +13,7 @@ function updateTimer() {
   if (seconds === 0) {
     $('payment').hidden = true;
     $('intent').removeAttribute('href');
-    $('status').textContent = 'QR expired. If you already paid, we are still checking for your payment.';
+    $('status').textContent = 'QR expired. If you already paid, check your payment status below.';
   }
 }
 
@@ -45,7 +45,7 @@ async function check() {
       $('status').textContent = 'Payment detected. Awaiting merchant confirmation.';
     } else if (order.status === 'expired') {
       $('status').textContent = Date.now() < order.matchUntil
-        ? 'QR expired. If you already paid, we are still checking for your payment.'
+        ? 'QR expired. If you already paid, check your payment status below.'
         : 'Checkout expired. If you already paid, contact the merchant with your receipt.';
     } else if (order.upiUri && /^upi:\/\/pay\?/.test(order.upiUri) &&
         /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(order.qr)) {

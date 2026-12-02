@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { fixedEqual, mac, secret } from './config.mjs';
-import { money, problem, view } from './payments.mjs';
+import { merchantView, money, problem } from './payments.mjs';
 
 const COOKIE = '__Host-upi_merchant';
 const SESSION_SECONDS = 2 * 60 * 60;
@@ -51,7 +51,7 @@ export function orderList(orders, query, now) {
   const collectedPaise = records.reduce((total, order) =>
     total + (order.status === 'succeeded' ? order.payablePaise : 0), 0);
   const all = records.map(order => ({
-    ...view(order, now), source: order.source ?? 'api',
+    ...merchantView(order, now), source: order.source ?? 'api',
     utr: order.confirmedReference ?? order.observedReference ?? null,
     reviewReason: order.reviewReason ?? null,
     legacyAndroidMatch: order.status === 'detected' && order.matchUntil === undefined &&
@@ -62,7 +62,7 @@ export function orderList(orders, query, now) {
   const filtered = all.filter(order => {
     counts[order.status]++;
     return (status === 'all' || order.status === status) &&
-      [order.id, order.reference, order.utr].some(value => value?.toLowerCase().includes(needle));
+      [order.id, order.reference, order.utr, order.customer?.name, order.customer?.mobile, order.customer?.email].some(value => value?.toLowerCase().includes(needle));
   });
   counts.all = all.length;
   const pageSize = 15;

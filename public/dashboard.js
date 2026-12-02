@@ -65,11 +65,25 @@ function orderRow(order) {
   const reference = row.insertCell();
   reference.textContent = order.reference;
   reference.title = order.id + (order.utr ? ' · UTR ' + order.utr : '');
+  const customer = row.insertCell();
+  customer.className = 'customer-cell';
+  if (order.customer) {
+    const name = document.createElement('strong');
+    name.textContent = order.customer.name;
+    const contact = document.createElement('small');
+    contact.textContent = order.customer.mobile + ' · ' + order.customer.email;
+    customer.append(name, contact);
+  } else {
+    customer.textContent = '—';
+  }
   row.insertCell().textContent = currency.format(order.payableAmount);
   const badge = document.createElement('span');
   badge.className = 'pill status-' + order.status;
-  badge.textContent = order.reviewReason === 'reused_amount' ? 'Review needed' : statusLabels[order.status];
+  badge.textContent = order.reviewReason ? 'Review needed' : statusLabels[order.status];
   if (order.reviewReason === 'reused_amount') badge.title = 'A credit matched a previously issued amount without a checkout reference';
+  if (order.reviewReason === 'reservation_boundary' || order.reviewReason === 'expiry_boundary') {
+    badge.title = 'The reported payment time overlaps a boundary of the reservation';
+  }
   row.insertCell().append(badge);
   row.insertCell().textContent = order.source === 'dashboard' ? 'Dashboard' : 'API';
   row.insertCell().textContent = time.format(order.createdAt);
@@ -203,7 +217,10 @@ $('new-link').addEventListener('click', () => {
   $('create-form').dataset.key = crypto.randomUUID();
   openModal('Create payment link', 'create-form');
 });
-onSubmit('create-form', 'modal-error', async data => {
+onSubmit('create-form', 'modal-error', async fields => {
+  const { reference, amount, customerName: name, customerMobile: mobile, customerEmail: email } = fields;
+  const data = { reference, amount };
+  if ([name, mobile, email].some(value => value.trim())) data.customer = { name, mobile, email };
   const created = await request('dashboard-create', { data, key: $('create-form').dataset.key });
   showLink(created);
   void refresh(1);
@@ -242,7 +259,7 @@ $('api-example').textContent = [
   '  -H "Authorization: Bearer $GATEWAY_API_KEY" \\',
   "  -H 'Idempotency-Key: A-1234' \\",
   "  -H 'Content-Type: application/json' \\",
-  '  -d \'{"reference":"A-1234","amount":"550.00","currency":"INR"}\''
+  '  -d \'{"reference":"A-1234","amount":"550.00","currency":"INR","customer":{"name":"Test Customer","mobile":"+919876543210","email":"customer@example.com"}}\''
 ].join('\n');
 $('copy-example').addEventListener('click', () => copy($('api-example').textContent));
 void refresh();

@@ -1,44 +1,140 @@
 import { createSign } from 'node:crypto';
+import { setTimeout as pause } from 'node:timers/promises';
+
+const BATCH_LIMIT = 24;
+const CONFLICT_LIMIT = 20;
+const CONFLICT_BUDGET_MS = 15_000;
+const writeQueues = new Map();
 let cached;
-function config(){
-  const url=new URL(process.env.FIREBASE_DATABASE_URL || 'https://invalid.invalid');
-  if(url.protocol!=='https:' || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)?\.(firebaseio\.com|firebasedatabase\.app)$/.test(url.hostname) || url.port || url.username || url.password || url.pathname!=='/' || url.search || url.hash) throw Error('Invalid database URL');
-  const email=process.env.FIREBASE_CLIENT_EMAIL, key=process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g,'\n');
-  if(!email || !key) throw Error('Database credentials missing');
-  return {url:url.origin,email,key};
-}
-export function dbConfigured(){try{config();return true;}catch{return false;}}
-async function token(){
-  if(cached && cached.expires>Date.now()+60000)return cached.value;
-  const {email,key}=config(), now=Math.floor(Date.now()/1000);
-  const enc=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
-  const claim=enc({alg:'RS256',typ:'JWT'})+'.'+enc({iss:email,scope:'https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/userinfo.email',aud:'https://oauth2.googleapis.com/token',iat:now,exp:now+3600});
-  const sig=createSign('RSA-SHA256').update(claim).sign(key).toString('base64url');
-  const r=await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'urn:ietf:params:oauth:grant-type:jwt-bearer',assertion:claim+'.'+sig}),signal:AbortSignal.timeout(8000)});
-  if(!r.ok)throw Error('Database authentication failed');
-  const j=await r.json();if(!j.access_token)throw Error('Database token missing');
-  cached={value:j.access_token,expires:Date.now()+Number(j.expires_in||3600)*1000};return cached.value;
-}
-async function request(path,{method='GET',data,etag,query,readTag=false}={}){
-  if(!/^[a-zA-Z0-9_/-]+$/.test(path))throw Error('Invalid database path');
-  const {url}=config();
-  const u=new URL(url+'/upigateway/'+path+'.json');
-  for(const [k,v] of Object.entries(query||{}))u.searchParams.set(k,String(v));
-  const headers={Authorization:'Bearer '+await token(),'Content-Type':'application/json'};
-  if(readTag)headers['X-Firebase-ETag']='true';
-  if(etag)headers['if-match']=etag;
-  const r=await fetch(u,{method,headers,body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(8000)});
-  if(r.status===412)return {conflict:true};
-  if(!r.ok)throw Error('Database request failed');
-  return {value:await r.json(),etag:r.headers.get('etag')};
-}
-export async function get(path,query){return (await request(path,{query})).value;}
-export async function transaction(path,mutate){
-  for(let i=0;i<6;i++){
-    const r=await request(path,{readTag:true});if(!r.etag)throw Error('Database concurrency check missing');
-    const next=mutate(r.value);if(next===undefined)return {changed:false,value:r.value};
-    const w=await request(path,{method:'PUT',data:next,etag:r.etag});
-    if(!w.conflict)return {changed:true,value:next};
+let refreshing;
+
+function config() {
+  const url = new URL(process.env.FIREBASE_DATABASE_URL || 'https://invalid.invalid');
+  if (url.protocol !== 'https:' ||
+      !/^[a-z0-9-]+(?:\.[a-z0-9-]+)?\.(firebaseio\.com|firebasedatabase\.app)$/.test(url.hostname) ||
+      url.port || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+    throw Error('Invalid database URL');
   }
-  throw Error('Database contention');
+  const email = process.env.FIREBASE_CLIENT_EMAIL;
+  const key = process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n');
+  if (!email || !key) throw Error('Database credentials missing');
+  return { url: url.origin, email, key };
+}
+
+export function dbConfigured() {
+  try { config(); return true; } catch { return false; }
+}
+
+async function refreshToken() {
+  const { email, key } = config();
+  const now = Math.floor(Date.now() / 1000);
+  const enc = x => Buffer.from(JSON.stringify(x)).toString('base64url');
+  const claim = enc({ alg: 'RS256', typ: 'JWT' }) + '.' + enc({
+    iss: email, scope: 'https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/userinfo.email',
+    aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600
+  });
+  const sig = createSign('RSA-SHA256').update(claim).sign(key).toString('base64url');
+  const response = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: claim + '.' + sig }),
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!response.ok) throw Error('Database authentication failed');
+  const result = await response.json();
+  if (!result.access_token) throw Error('Database token missing');
+  cached = { value: result.access_token, expires: Date.now() + Number(result.expires_in || 3600) * 1000 };
+  return cached.value;
+}
+
+async function token() {
+  if (cached && cached.expires > Date.now() + 60_000) return cached.value;
+  refreshing ??= refreshToken().finally(() => { refreshing = undefined; });
+  return refreshing;
+}
+
+async function request(path, { method = 'GET', data, etag, query, readTag = false } = {}) {
+  if (!/^[a-zA-Z0-9_/-]+$/.test(path)) throw Error('Invalid database path');
+  const { url } = config();
+  const endpoint = new URL(url + '/upigateway/' + path + '.json');
+  for (const [key, value] of Object.entries(query || {})) endpoint.searchParams.set(key, String(value));
+  const headers = { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' };
+  if (readTag) headers['X-Firebase-ETag'] = 'true';
+  if (etag) headers['if-match'] = etag;
+  const response = await fetch(endpoint, {
+    method, headers, body: data === undefined ? undefined : JSON.stringify(data),
+    signal: AbortSignal.timeout(8000)
+  });
+  const tag = response.headers.get('etag');
+  if (response.status === 412) {
+    return { conflict: true, etag: tag, value: tag ? await response.json() : undefined };
+  }
+  if (!response.ok) throw Error('Database request failed');
+  return { value: await response.json(), etag: tag };
+}
+
+export async function get(path, query) {
+  return (await request(path, { query })).value;
+}
+
+export function transaction(path, mutate) {
+  return new Promise((resolve, reject) => {
+    const operation = { mutate, resolve, reject };
+    const pending = writeQueues.get(path);
+    if (pending) {
+      pending.push(operation);
+      return;
+    }
+    const queue = [operation];
+    writeQueues.set(path, queue);
+    // Concurrent requests on this instance can share one optimistic write.
+    setTimeout(() => void drain(path, queue), 5);
+  });
+}
+
+async function drain(path, queue) {
+  try {
+    while (queue.length) {
+      const batch = queue.splice(0, BATCH_LIMIT);
+      try {
+        const outcomes = await commit(path, batch);
+        batch.forEach((operation, index) => {
+          const outcome = outcomes[index];
+          if (outcome.error) operation.reject(outcome.error);
+          else operation.resolve(outcome);
+        });
+      } catch (error) {
+        batch.forEach(operation => operation.reject(error));
+      }
+    }
+  } finally {
+    writeQueues.delete(path);
+  }
+}
+
+async function commit(path, batch) {
+  const deadline = performance.now() + CONFLICT_BUDGET_MS;
+  let snapshot = await request(path, { readTag: true });
+  for (let attempt = 0; attempt < CONFLICT_LIMIT; attempt++) {
+    if (!snapshot.etag) throw Error('Database concurrency check missing');
+    let value = snapshot.value;
+    let changed = false;
+    const outcomes = batch.map(operation => {
+      try {
+        const next = operation.mutate(batch.length === 1 ? value : structuredClone(value));
+        if (next === undefined) return { changed: false, value };
+        value = next;
+        changed = true;
+        return { changed: true, value };
+      } catch (error) {
+        return { error };
+      }
+    });
+    if (!changed) return outcomes;
+    const write = await request(path, { method: 'PUT', data: value, etag: snapshot.etag });
+    if (!write.conflict) return outcomes;
+    if (performance.now() >= deadline) break;
+    await pause(Math.floor(Math.random() * Math.min(12 * 2 ** attempt, 225)));
+    snapshot = write.etag ? write : await request(path, { readTag: true });
+  }
+  throw Object.assign(Error('Gateway is busy. Retry with the same request ID.'), { status: 503 });
 }

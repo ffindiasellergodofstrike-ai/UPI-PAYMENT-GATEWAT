@@ -46,7 +46,7 @@ export function androidAlert(input, device) {
   return {
     source: 'android', eventId: device + ':' + input.id, amountPaise: amount, reference: reference(text),
     orderId: checkoutReference(text), occurredAt: refined || time === null ? input.postedAt : time,
-    precisionMs: refined || time === null ? 1 : 60_000, postTimeOnly: time === null
+    earliestAt: time ?? input.postedAt, precisionMs: refined || time === null ? 1 : 60_000, postTimeOnly: time === null
   };
 }
 

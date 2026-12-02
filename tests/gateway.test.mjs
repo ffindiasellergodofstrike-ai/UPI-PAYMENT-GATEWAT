@@ -78,15 +78,15 @@ test('QR uses exact payable paise, repeat creation is stable and two orders neve
   assert.throws(() => amountPaise('550.001'), { status: 400 });
 });
 
-test('a four-minute QR releases its exact amount only after the fifteen-minute reservation', () => {
+test('QR and exact amount expire together at five minutes', () => {
   const request = { amount: 55099, key: 'a', fingerprint: 'a', account: 'a', start: 29, now, id: 'a' };
   const { state } = reserve(null, request);
   const order = state.orders.a;
   assert.equal(order.payablePaise, 55099);
-  assert.equal(view(order, now + 4 * 60_000 - 1).status, 'pending');
-  assert.equal(view(order, now + 4 * 60_000).status, 'expired');
-  assert.throws(() => reserve(state, { ...request, key: 'b', id: 'b', now: now + 15 * 60_000 - 1 }), { status: 409 });
-  const next = reserve(state, { ...request, key: 'b', id: 'b', now: now + 15 * 60_000 });
+  assert.equal(view(order, now + 5 * 60_000 - 1).status, 'pending');
+  assert.equal(view(order, now + 5 * 60_000).status, 'expired');
+  assert.throws(() => reserve(state, { ...request, key: 'b', id: 'b', now: now + 5 * 60_000 - 1 }), { status: 409 });
+  const next = reserve(state, { ...request, key: 'b', id: 'b', now: now + 5 * 60_000 });
   assert.equal(next.state.orders.b.payablePaise, 55099);
   assert.equal(next.state.orders.b.amountReused, true);
 });
@@ -204,16 +204,18 @@ test('verification and webhook state are atomic, duplicate events and reused UTR
   assert.equal(Object.keys(await store.outbox()).length, 2);
 });
 
-test('a signed Android notification can verify a late payment without a UTR or embedded Paytm time', async () => {
+test('a queued Android notification can verify an in-window payment without a UTR', async () => {
   const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
   const order = (await store.create(orderInput('order', now))).order;
   const late = now + 7 * 60_000;
+  const paidAt = now + 299_999;
   assert.equal(view(order, late).status, 'expired');
   const evidence = androidAlert(snapshot(view(order, late).payableAmount, {
-    postedAt: late, text: '₹' + view(order, late).payableAmount + ' Received from Test User'
+    postedAt: paidAt, text: '₹' + view(order, late).payableAmount + ' Received from Test User'
   }), 'device');
   assert.equal(evidence.reference, null);
   assert.ok(evidence.postTimeOnly);
+  assert.equal((await store.observe({ ...evidence, eventId: 'after-window', occurredAt: now + 300_000 }, late)).result, 'unmatched');
   const first = await store.observe(evidence, late);
   assert.equal(first.result, 'succeeded');
   assert.equal((await store.get(order.id)).verification, 'android_notification');
@@ -224,7 +226,7 @@ test('a signed Android notification can verify a late payment without a UTR or e
 
 test('Android still auto-confirms when Paytm reports a time rounded to the minute', async () => {
   const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
-  const order = (await store.create(orderInput('minute', now - 10_000))).order;
+  const order = (await store.create(orderInput('minute', now - 35_000))).order;
   const text = '₹' + view(order, now).payableAmount + ' Received from Test User\nReceived on 27 Aug 2026 06:38 PM';
   const evidence = androidAlert(snapshot('', { postedAt: now + 90_000, text }), 'device');
   assert.equal(evidence.precisionMs, 60_000);
@@ -235,7 +237,7 @@ test('same-amount reissue rejects ambiguous or replayed credits and accepts an i
   const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
   const differentKey = key => ({ ...orderInput(key, now), amount: 55099 });
   const original = (await store.create(differentKey('original'))).order;
-  const release = now + 15 * 60_000;
+  const release = now + 5 * 60_000;
   const reissue = (await store.create({ ...differentKey('replacement'), now: release })).order;
   assert.equal(original.payablePaise, reissue.payablePaise);
   const newCredit = paidAlert(reissue, { occurredAt: release + 1000, eventId: 'new-event', reference: '111111111111' });
@@ -363,14 +365,17 @@ test('merchant dashboard uses a private session, creates a QR, and verifies a ma
   assert.equal(login.status, 200);
   assert.match(login.headers['set-cookie'], /; Secure; HttpOnly; SameSite=Strict$/);
   const session = { ...browser, cookie: login.headers['set-cookie'].split(';')[0] };
+  const buyer = { name: 'Dashboard buyer', mobile: '+919876543210', email: 'buyer@example.com' };
   const created = await request(handler, 'dashboard-create', 'POST', {
-    headers: { ...session, 'idempotency-key': 'new-dashboard-order' }, body: { amount: '550.00', reference: 'TEST-1' }
+    headers: { ...session, 'idempotency-key': 'new-dashboard-order' },
+    body: { amount: '550.00', reference: 'TEST-1', customer: buyer }
   });
   assert.equal(created.status, 201);
   assert.match(created.json.qr, /^data:image\/png;base64,/);
   const id = created.json.id;
   const list = await request(handler, 'dashboard-orders', 'GET', { headers: session });
   assert.equal(list.json.orders[0].source, 'dashboard');
+  assert.deepEqual(list.json.orders[0].customer, buyer);
   assert.equal(list.json.counts.pending, 1);
   assert.equal((await request(handler, 'dashboard-link', 'POST', { headers: session, body: { id } })).json.checkoutUrl, created.json.checkoutUrl);
 
@@ -411,7 +416,7 @@ test('maintenance deletes expired and failed unpaid orders after retention and a
   assert.equal((await store.get(detected.id)).status, 'detected');
 });
 
-test('customer checkout hides the QR at four minutes and updates to successful after a late signed alert', async t => {
+test('checkout hides the QR at five minutes and confirms a delayed signed alert from within the window', async t => {
   t.mock.timers.enable({ apis: ['Date'], now });
   const settings = { ...config, autoConfirm: true };
   const store = paymentStore(settings, memoryDatabase());
@@ -423,10 +428,10 @@ test('customer checkout hides the QR at four minutes and updates to successful a
     body: { reference: 'LATE-QR', amount: '550.00' }
   });
   assert.equal(created.status, 201);
-  assert.equal(created.json.expiresAt - created.json.createdAt, 240_000);
-  assert.equal(created.json.matchUntil - created.json.createdAt, 900_000);
+  assert.equal(created.json.expiresAt - created.json.createdAt, 300_000);
+  assert.equal(created.json.matchUntil - created.json.createdAt, 300_000);
   const [id, token] = new URL(created.json.checkoutUrl).hash.slice(1).split('.');
-  t.mock.timers.setTime(now + 240_000);
+  t.mock.timers.setTime(now + 300_000);
   const open = () => request(handler, 'checkout', 'POST', { body: { id, token } });
   const expired = await open();
   assert.equal(expired.json.status, 'expired');
@@ -436,7 +441,7 @@ test('customer checkout hides the QR at four minutes and updates to successful a
   const deviceId = 'android-test';
   const timestamp = String(Math.floor(Date.now() / 1000));
   const input = JSON.stringify(snapshot('', {
-    postedAt: Date.now(), text: '₹' + created.json.payableAmount + ' Received from Test User'
+    postedAt: now + 299_999, text: '₹' + created.json.payableAmount + ' Received from Test User'
   }));
   const matched = await request(handler, 'android', 'POST', {
     body: { deviceId, payload: input },
@@ -445,4 +450,91 @@ test('customer checkout hides the QR at four minutes and updates to successful a
   });
   assert.equal(matched.json.result, 'succeeded');
   assert.equal((await open()).json.status, 'succeeded');
+});
+
+test('a rounded payment time straddling QR expiry stays in review', async () => {
+  const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
+  const { order } = await store.create(orderInput('expiry-boundary', now));
+  const alert = paidAlert(order, { occurredAt: order.expiresAt - 10_000, precisionMs: 60_000 });
+  const result = await store.observe(alert, order.expiresAt + 65_000);
+  assert.equal(result.result, 'ambiguous');
+  assert.equal((await store.get(order.id)).reviewReason, 'reservation_boundary');
+  assert.equal(view(await store.get(order.id), order.expiresAt + 65_000).status, 'expired');
+});
+
+test('a whole-rupee amount has ninety-nine distinct offsets within one rupee', () => {
+  let state;
+  for (let i = 0; i < 99; i++) {
+    ({ state } = reserve(state, {
+      amount: 55000, key: 'capacity-' + i, fingerprint: 'capacity-' + i, id: 'order-' + i, now, start: i, account: 'a'
+    }));
+  }
+  const amounts = Object.values(state.orders).map(order => order.payablePaise);
+  assert.equal(new Set(amounts).size, 99);
+  assert.equal(Math.min(...amounts), 55001);
+  assert.equal(Math.max(...amounts), 55099);
+  assert.throws(() => reserve(state, {
+    amount: 55000, key: 'capacity-extra', fingerprint: 'extra', id: 'extra', now, start: 0, account: 'a'
+  }), { status: 409 });
+});
+
+test('customer data stays private and is preserved from pending through successful payment', async () => {
+  const settings = { ...config, autoConfirm: true };
+  const store = paymentStore(settings, memoryDatabase());
+  const handler = gateway({
+    paymentStore: () => store, dbConfigured: () => true, readSettings: () => settings, sendEvent: async () => {}
+  });
+  const headers = { authorization: 'Bearer ' + key, 'idempotency-key': 'customer-interaction' };
+  const sendCreate = customer => request(handler, 'create', 'POST', {
+    headers, body: { reference: 'ORDER-PII', amount: '550.00', customer }
+  });
+  assert.equal((await sendCreate({ name: 'Asha' })).status, 400);
+  assert.equal((await sendCreate({ name: 'Asha', mobile: '123', email: 'asha@example.com' })).status, 400);
+  assert.equal((await sendCreate({ name: 'Asha', mobile: '9876543210', email: 'asha' })).status, 400);
+
+  const raw = { name: '  आशा   शर्मा ', mobile: '9876543210', email: 'Asha@EXAMPLE.COM', extra: 'ignore' };
+  const normalized = { name: 'आशा शर्मा', mobile: '+919876543210', email: 'Asha@example.com' };
+  const made = await sendCreate(raw);
+  assert.equal(made.status, 201);
+  assert.deepEqual(made.json.customer, normalized);
+  const id = made.json.id;
+  assert.deepEqual((await store.get(id)).customer, normalized);
+  assert.equal((await sendCreate(normalized)).json.id, id);
+  assert.equal((await sendCreate({ ...normalized, email: 'changed@example.com' })).status, 409);
+  assert.equal((await request(handler, 'status', 'GET', { id })).status, 401);
+
+  const [, token] = new URL(made.json.checkoutUrl).hash.slice(1).split('.');
+  const checkout = () => request(handler, 'checkout', 'POST', { body: { id, token } });
+  assert.equal('customer' in (await checkout()).json, false);
+  assert.ok(!made.json.upiUri.includes(normalized.mobile));
+  const stored = await store.get(id);
+  const paidAt = Date.now();
+  const { eventId } = await store.observe(paidAlert(stored, { occurredAt: paidAt }), paidAt);
+  const paid = await request(handler, 'status', 'GET', { headers, id });
+  assert.equal(paid.json.status, 'succeeded');
+  assert.equal(paid.json.succeededAt, paidAt);
+  assert.deepEqual(paid.json.customer, normalized);
+  assert.equal('customer' in (await checkout()).json, false);
+  assert.equal('customer' in (await store.outbox())[eventId].body.payment, false);
+  assert.deepEqual((await store.get(id)).customer, normalized);
+});
+
+test('a rounded timestamp which may start before reservation needs review', async () => {
+  const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
+  const { order } = await store.create(orderInput('start-boundary', now));
+  const result = await store.observe(paidAlert(order, {
+    occurredAt: order.createdAt - 10_000, precisionMs: 60_000
+  }), now + 65_000);
+  assert.equal(result.result, 'ambiguous');
+  assert.equal((await store.get(order.id)).status, 'pending');
+  assert.equal((await store.get(order.id)).reviewReason, 'reservation_boundary');
+});
+
+test('notification post time inside the window does not erase an earlier reported minute', async () => {
+  const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
+  const { order } = await store.create(orderInput('refined-boundary', now - 10_000));
+  const alert = androidAlert(snapshot(view(order, now).payableAmount), 'device');
+  assert.equal(alert.occurredAt, now);
+  assert.equal((await store.observe(alert, now)).result, 'ambiguous');
+  assert.equal((await store.get(order.id)).reviewReason, 'reservation_boundary');
 });

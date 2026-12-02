@@ -2,9 +2,10 @@ import QRCode from 'qrcode';
 import { androidAlert } from '../server/alerts.mjs';
 import { fixedEqual, mac, requireBearer, secret, settings as readSettings } from '../server/config.mjs';
 import { closeSession, openSession, orderList, requireSameOrigin, requireSession } from '../server/dashboard.mjs';
+import { customerDetails } from '../server/customer.mjs';
 import { dbConfigured } from '../server/database.mjs';
 import { pollGmail } from '../server/gmail.mjs';
-import { amountPaise, digest, paymentStore, problem, view } from '../server/payments.mjs';
+import { amountPaise, digest, merchantView, paymentStore, problem, view } from '../server/payments.mjs';
 import { retryEvents, sendEvent } from '../server/webhooks.mjs';
 
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -124,7 +125,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       }
       if (action === 'status') {
         requireBearer(req, 'GATEWAY_API_KEY');
-        return send(200, view(await getOrder(store, req.query.id)));
+        return send(200, merchantView(await getOrder(store, req.query.id), now));
       }
       if (action === 'checkout') {
         const data = payload(req);
@@ -147,7 +148,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
             typeof data.reference !== 'string' || !/^\d{12}$/.test(data.reference)) {
           throw problem(400, 'Provide a valid order ID and 12-digit UTR from Paytm or bank records');
         }
-        const verifiedAmount = dashboard ? amountPaise(data.verifiedAmount) : null;
+        const verifiedAmount = dashboard || data.verifiedAmount !== undefined ? amountPaise(data.verifiedAmount) : null;
         const order = await store.confirm(data.id, data.reference, now, verifiedAmount);
         await deliver(digest(order.id + ':payment.succeeded'));
         return send(200, view(order));
@@ -161,8 +162,14 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
           !referencePattern.test(data.reference) || (data.currency !== undefined && data.currency !== 'INR')) {
         throw problem(400, 'Provide an order reference, Idempotency-Key, and INR currency');
       }
-      const { order, created } = await store.create({ key, reference: data.reference, amount: amountPaise(data.amount), now, source: dashboard ? 'dashboard' : 'api' });
-      return send(created ? 201 : 200, await paymentInstructions(order, settings));
+      const customer = customerDetails(data.customer);
+      const { order, created } = await store.create({
+        key, reference: data.reference, amount: amountPaise(data.amount), customer, now,
+        source: dashboard ? 'dashboard' : 'api'
+      });
+      return send(created ? 201 : 200, {
+        ...await paymentInstructions(order, settings), customer: order.customer ?? null
+      });
     } catch (error) {
       if (!error.status) console.error('Gateway request failed', { action, name: error.name });
       return send(error.status || 500, { error: error.status ? error.message : 'Gateway request failed' });

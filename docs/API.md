@@ -1,0 +1,174 @@
+# UPI Gateway API
+
+Gateway origin `https://upigateway-eta.vercel.app`. Routes and examples describe this checkout revision. Use the configured origin for other installations.
+
+## Storefront integration
+
+1. Website A validates the cart and calculates the order amount on its server. It sends the amount, order reference and customer details to the gateway.
+2. Store the gateway order ID against Website A's order. Redirect the customer to `checkoutUrl` or render the supplied `qr` alongside the exact `payableAmount`.
+3. Receive signed webhooks or poll status from your server. Update the corresponding Website A order idempotently after `succeeded`. Check the order ID, reference, INR currency and exact payable amount against the values saved at creation.
+
+Store `GATEWAY_API_KEY` in the storefront server environment. Send it as `Authorization: Bearer <key>`. Customer-facing code needs only the checkout URL. All JSON endpoints use `Content-Type: application/json` for bodies. The gateway rejects payloads above its 16,384-character JSON limit.
+
+## Create a payment
+
+`POST /api/gateway?action=create`
+
+Required headers are `Authorization: Bearer <GATEWAY_API_KEY>` and `Idempotency-Key: <stable checkout attempt ID>`.
+
+```bash
+curl -X POST 'https://upigateway-eta.vercel.app/api/gateway?action=create' \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -H 'Idempotency-Key: A-550-attempt-1' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "reference": "A-550",
+    "amount": "550.00",
+    "currency": "INR",
+    "customer": {
+      "name": "Test Customer",
+      "mobile": "+919876543210",
+      "email": "customer@example.com"
+    }
+  }'
+```
+
+| Field | Format |
+|---|---|
+| `reference` | Website A order reference of 1–100 ASCII letters, digits, underscores, hyphens, dots or colons. Use an internal order reference. |
+| `amount` | INR decimal string from `"1.00"` to `"99999.99"`, with up to two decimal places |
+| `currency` | `INR`; defaults to INR |
+| `customer.name` | Unicode name, up to 100 characters |
+| `customer.mobile` | E.164 international number, or 10-digit Indian mobile beginning with 6–9. Indian numbers are stored with `+91`. |
+| `customer.email` | Email address, up to 254 characters |
+
+New storefront integrations should send all three customer fields. Existing calls may omit `customer`. When supplied, the object must include valid values for all three fields.
+
+A successful create returns HTTP 201. A retry using the same idempotency key and the same normalized input returns HTTP 200 and the original order. Changing the amount, reference or customer details for a previously used key returns HTTP 409. Create a new attempt with a new key if the old link expired.
+
+Example response
+
+```json
+{
+  "id": "8bff2711-1c81-4fcb-9e46-e21f1f56aa10",
+  "reference": "A-550",
+  "requestedAmount": "550.00",
+  "payableAmount": "550.34",
+  "currency": "INR",
+  "createdAt": 1796188200000,
+  "expiresAt": 1796188500000,
+  "matchUntil": 1796188500000,
+  "verification": null,
+  "succeededAt": null,
+  "status": "pending",
+  "checkoutUrl": "https://upigateway-eta.vercel.app/checkout.html#<order-id>.<checkout-token>",
+  "upiUri": "upi://pay?pa=merchant%40paytm&pn=Example%20Merchant&am=550.34&cu=INR&tn=Order%20<order-id>",
+  "qr": "data:image/png;base64,<image>",
+  "customer": {
+    "name": "Test Customer",
+    "mobile": "+919876543210",
+    "email": "customer@example.com"
+  }
+}
+```
+
+All timestamps are Unix milliseconds. New QR codes and amount reservations end five minutes after order creation. During that window, an active pending order includes `qr` and `upiUri`. An expired link can still show status. At most 99 whole-rupee decimal offsets are available for the same price at once. If they are occupied, create returns HTTP 409. For a request of ₹550.00 the payable range is ₹550.01 to ₹550.99.
+
+The gateway reserves the exact payable amount atomically. A signed Android credit can confirm a first-use amount when its timestamp falls within one reservation. Once an amount has been reissued, an alert needs the matching checkout reference for automatic confirmation. An ambiguous credit is marked for review. A queued event from within the original window can still arrive later.
+
+## Read payment status
+
+`GET /api/gateway?action=status&id=<gateway-order-id>`
+
+```bash
+curl -G 'https://upigateway-eta.vercel.app/api/gateway' \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  --data-urlencode 'action=status' \
+  --data-urlencode 'id=8bff2711-1c81-4fcb-9e46-e21f1f56aa10'
+```
+
+Returns the payment fields from create, plus `customer`, excluding `qr`, `upiUri` and `checkoutUrl`. Older orders without customer data return `customer: null`. `succeededAt` records when the gateway first marked the order successful. Older successful orders without that timestamp return `null`.
+
+| Status | Meaning |
+|---|---|
+| `pending` | Payment reservation is active, awaiting a matching payment |
+| `expired` | Unpaid checkout has passed its QR expiry. A delayed eligible alert can still update the order. |
+| `detected` | Credit evidence was matched and needs further confirmation |
+| `succeeded` | Notification matching or a merchant check confirmed the order |
+| `failed` | Merchant closed an unpaid order |
+
+A successful order's `verification` indicates source, such as `android_notification` or `dashboard_verified`. Android confirmation is based on the merchant's signed notification and differs from a provider settlement response. Fulfil according to the evidence requirements of your storefront. Gmail may add evidence as `detected`.
+
+## Public checkout
+
+`POST /api/gateway?action=checkout` accepts JSON `{"id":"<order ID>","token":"<token from checkoutUrl>"}`. The hosted page calls this endpoint automatically and refreshes order status. It returns payment and QR fields without customer contact data. A checkout token grants access to the payment display for that order. Share it only as part of the customer's checkout link.
+
+## Signed webhooks
+
+Set `MERCHANT_WEBHOOK_URL` and `MERCHANT_WEBHOOK_SECRET` in the gateway. The gateway sends a JSON POST containing `id` (event ID), `type`, `createdAt` and `payment`. The event types are `payment.detected` and `payment.succeeded`. The `payment` object contains order ID, reference, status, amounts, validation source and timestamps. Customer contact data is available through the authenticated status call.
+
+Headers include `X-Gateway-Timestamp` (Unix seconds), `X-Gateway-Event-Id` and `X-Gateway-Signature`. The signature is `sha256=<hex>`, computed with HMAC-SHA256 over the timestamp, a dot and the exact raw request body.
+
+```js
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+export function verifyGatewayWebhook({ rawBody, timestamp, signature, eventId, secret }) {
+  if (!/^\d{10}$/.test(timestamp ?? '') ||
+      Math.abs(Date.now() / 1000 - Number(timestamp)) > 300 ||
+      !/^sha256=[a-f0-9]{64}$/.test(signature ?? '')) return null;
+
+  const received = Buffer.from(signature.slice(7), 'hex');
+  const expected = createHmac('sha256', secret)
+    .update(timestamp + '.')
+    .update(rawBody)
+    .digest();
+  if (!timingSafeEqual(received, expected)) return null;
+
+  let event;
+  try { event = JSON.parse(rawBody.toString('utf8')); } catch { return null; }
+  if (!event || event.id !== eventId) return null;
+  return event;
+}
+```
+
+Pass the untouched request body as a Buffer. Validate the event type and find the order in your database. Save the signed event ID and order update in one local database transaction before returning HTTP 2xx. Retries reuse the event ID. Events may arrive out of order, so a detected event should never downgrade a successful order. Non-2xx responses are retried by the gateway maintenance route, up to 12 attempts.
+
+## Merchant-only and operations routes
+
+| Route | Request and access |
+|---|---|
+| `POST /api/gateway?action=confirm` | Admin bearer `GATEWAY_ADMIN_KEY`, JSON `{"id":"<order ID>","reference":"<12-digit UTR>","verifiedAmount":"550.34"}`. When present, `verifiedAmount` must match the order. Check the amount and receiving account in Paytm or bank records before confirming. |
+| `POST /api/gateway?action=dashboard-login` | Same-origin JSON `{"key":"<GATEWAY_ADMIN_KEY>"}`, returns an HttpOnly merchant session cookie valid for up to two hours. |
+| `POST /api/gateway?action=dashboard-logout` | Same-origin POST clears the session cookie. |
+| `GET /api/gateway?action=dashboard-orders` | Merchant session. Optional `status`, `search` and one-based `page` query fields. Search includes order references, UTRs and customer fields. |
+| `POST /api/gateway?action=dashboard-create` | Same-origin merchant session, create payload and `Idempotency-Key` as above. |
+| `POST /api/gateway?action=dashboard-link` | Same-origin merchant session, JSON `{"id":"<order ID>"}`; returns checkout display fields. |
+| `POST /api/gateway?action=dashboard-confirm` | Same-origin merchant session, JSON `{"id":"<order ID>","reference":"<12-digit UTR>","verifiedAmount":"550.34"}`. |
+| `POST /api/gateway?action=dashboard-fail` | Same-origin merchant session, JSON `{"id":"<order ID>"}`; marks an unpaid order failed. |
+| `POST /api/gateway?action=dashboard-recheck` | Same-origin merchant session, JSON `{"id":"<order ID>"}`; rechecks eligible legacy Android evidence. |
+| `POST /api/gateway?action=android` | Android relay only. Signs `<deviceId>.<Unix seconds>.<payload JSON string>` with `ANDROID_OBSERVER_SECRET`. Body contains `deviceId` and `payload`, the exact JSON string for the Paytm snapshot. Headers are `X-Observer-Timestamp` and `X-Observer-Signature` (hex). |
+| `GET /api/gateway?action=health` | Public service check returns `ok` and `paymentsEnabled`. |
+| `GET /api/maintenance` | `Authorization: Bearer <CRON_SECRET>`. Runs Gmail polling when configured, webhook retries and expired data cleanup. |
+
+Common errors return JSON containing `error`.
+
+| HTTP | Meaning |
+|---|---|
+| 400 | Invalid request, amount, reference or customer details |
+| 401 | Invalid bearer, observer signature, checkout token or expired merchant session |
+| 403 | Dashboard write from a mismatched origin |
+| 404 | Order or route was not found |
+| 405 | Incorrect HTTP method |
+| 409 | Idempotency conflict, no available amount, or verification requires review |
+| 413 | Request body exceeds the API limit |
+| 500 | Unexpected gateway or database error |
+| 502 | One of the maintenance tasks failed |
+| 503 | Gateway is disabled, configuration is incomplete, or Firebase is busy. Retry with the same idempotency key. |
+
+## Firebase data
+
+The server stores one private record per order under `upigateway/checkoutV2/orders/<order-id>`. The record includes `reference`, `requestedPaise`, `payablePaise`, optional `customer: { name, mobile, email }`, payment timestamps, `source` and `status`. Create stores `pending`. Confirmation changes the same record to `succeeded`, retaining its customer data. There is no extra draft record. The app derives `expired` from the saved expiry of an unpaid order.
+
+The repository's `database.rules.json` includes a `status` index for administrative queries. For example, the Admin SDK can use `ref.orderByChild("status").equalTo("pending")` or `equalTo("succeeded")` on the order collection. Integrate that index into your Firebase project's existing rules if you want these queries to be indexed. Database rules deny direct browser access. Customer information is included only in authenticated merchant responses and excluded from the QR, public checkout and webhook body.
+
+Successful orders and detected orders remain in the database. Scheduled cleanup removes unpaid expired and failed orders after their seven-day retention window.

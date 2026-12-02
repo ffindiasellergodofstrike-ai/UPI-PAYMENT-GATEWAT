@@ -58,7 +58,7 @@
               <button type="button" id="refresh" class="secondary">Refresh</button>
             </header>
             <form id="filters" class="filters">
-              <input name="search" type="search" maxlength="100" placeholder="Search reference, order ID or UTR" aria-label="Search orders">
+              <input name="search" type="search" maxlength="100" placeholder="Search order, customer or UTR" aria-label="Search orders">
               <select name="status" aria-label="Filter by status">
                 <option value="all">All statuses</option><option value="pending">Pending</option><option value="detected">Detected</option>
                 <option value="succeeded">Successful</option><option value="expired">Expired</option><option value="failed">Failed</option>
@@ -66,7 +66,7 @@
               <button type="submit" class="secondary">Search</button>
             </form>
             <div class="table-scroll">
-              <table><thead><tr><th>Reference</th><th>Payable</th><th>Status</th><th>Source</th><th>Created</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody id="order-rows"></tbody></table>
+              <table><thead><tr><th>Reference</th><th>Customer</th><th>Payable</th><th>Status</th><th>Source</th><th>Created</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody id="order-rows"></tbody></table>
             </div>
             <p id="empty" class="empty" hidden>No orders match this view.</p>
             <footer class="pager"><span id="page-summary">Page 1 of 1</span><div><button id="prev" type="button" class="secondary" disabled>Previous</button><button id="next" type="button" class="secondary" disabled>Next</button></div></footer>
@@ -86,7 +86,7 @@
               <h2>Check status and webhooks</h2>
               <p>Read the order with <code>GET /api/gateway?action=status&amp;id=&lt;id&gt;</code> using the same bearer key.</p>
               <p>For push updates, configure <code>MERCHANT_WEBHOOK_URL</code> and verify signed <code>payment.detected</code> and <code>payment.succeeded</code> events on your server.</p>
-              <a class="secondary" href="https://github.com/ffindiasellergodofstrike-ai/UPI-PAYMENT-GATEWAT#storefront-integration">Integration guide ↗</a>
+              <a class="secondary" href="https://github.com/ffindiasellergodofstrike-ai/UPI-PAYMENT-GATEWAT/blob/main/docs/API.md">Integration guide ↗</a>
             </article>
           </div>
         </section>
@@ -114,7 +114,14 @@
     <form id="create-form" hidden>
       <label>Order reference<input name="reference" required maxlength="100" pattern="[A-Za-z0-9_.:\-]+" placeholder="ORD-1001"></label>
       <label>Requested amount (INR)<input name="amount" required inputmode="decimal" placeholder="550.00"></label>
-      <p class="hint">The QR is available for four minutes. The amount stays reserved for 15 minutes for late payments.</p>
+      <fieldset class="customer-fields">
+        <legend>Customer details</legend>
+        <label>Name<input name="customerName" autocomplete="name" maxlength="100"></label>
+        <label>Mobile<input name="customerMobile" type="tel" autocomplete="tel" maxlength="32"></label>
+        <label>Email<input name="customerEmail" type="email" autocomplete="email" maxlength="254"></label>
+        <p class="hint">Fill all three fields when adding a customer.</p>
+      </fieldset>
+      <p class="hint">The QR and its reserved amount expire together after five minutes.</p>
       <button type="submit" class="primary">Create payment link</button>
     </form>
     <section id="link-result" hidden>

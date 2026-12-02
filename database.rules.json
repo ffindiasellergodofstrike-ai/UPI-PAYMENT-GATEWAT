@@ -1,6 +1,13 @@
 {
   "rules": {
     ".read": false,
-    ".write": false
+    ".write": false,
+    "upigateway": {
+      "checkoutV2": {
+        "orders": {
+          ".indexOn": ["status"]
+        }
+      }
+    }
   }
 }
