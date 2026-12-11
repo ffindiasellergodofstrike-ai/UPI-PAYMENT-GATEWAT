@@ -72,9 +72,9 @@ Example response
 }
 ```
 
-All timestamps are Unix milliseconds. New QR codes and amount reservations end five minutes after order creation. During that window, an active pending order includes `qr` and `upiUri`. An expired link can still show status. At most 99 whole-rupee decimal offsets are available for the same price at once. If they are occupied, create returns HTTP 409. For a request of ₹550.00 the payable range is ₹550.01 to ₹550.99.
+All timestamps are Unix milliseconds. A new QR has a five-minute expiry. During that window, an active pending order includes `qr` and `upiUri`. An expired link can still show status. At most 99 whole-rupee decimal offsets are available for the same price at once. If they are occupied, create returns HTTP 409. For a request of ₹550.00 the payable range is ₹550.01 to ₹550.99.
 
-The gateway reserves the exact payable amount atomically. A signed Android credit can confirm a first-use amount when its timestamp falls within one reservation. Once an amount has been reissued, an alert needs the matching checkout reference for automatic confirmation. An ambiguous credit is marked for review. A queued event from within the original window can still arrive later.
+The gateway reserves the exact payable amount atomically until the order succeeds or the QR expires, whichever occurs first. A signed Android credit can confirm a single matching reservation by exact amount and timestamp, including when the amount was used by an earlier order. The matching window includes the reservation start and ends immediately before release. The gateway deduplicates Android notification IDs and checks any supplied UTR. An alert with only a rounded timestamp that crosses a reservation boundary can require review. A queued event from within the original window can still arrive later.
 
 ## Read payment status
 

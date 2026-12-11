@@ -23,9 +23,17 @@ function matchUntil(order) {
   return order.matchUntil ?? order.expiresAt;
 }
 
+function reservationEnd(order) {
+  // Allocation and alert matching close the same window when an amount is released.
+  const expiry = matchUntil(order);
+  return order.status === 'succeeded' && order.succeededAt != null
+    ? Math.min(expiry, order.succeededAt)
+    : expiry;
+}
+
 function releaseAt(state, slot) {
   const order = state.orders[slot.id];
-  return order ? matchUntil(order) : slot.releaseAt;
+  return order ? reservationEnd(order) : slot.releaseAt;
 }
 
 function usedBefore(state, order) {
@@ -49,7 +57,7 @@ export function merchantView(order, now = Date.now()) {
 
 function initialize(state) {
   state ??= {};
-  for (const key of ['orders', 'idempotency', 'slots', 'alerts', 'references', 'outbox', 'usedAmounts']) state[key] ??= {};
+  for (const key of ['orders', 'idempotency', 'slots', 'alerts', 'references', 'outbox']) state[key] ??= {};
   return state;
 }
 
@@ -63,31 +71,22 @@ export function reserve(state, input) {
   const base = Math.floor(input.amount / 100) * 100;
   const minimumOffset = Math.max(1, input.amount - base);
   let payable;
-  let previouslyUsed;
-  const history = state.usedAmounts[input.account] ??= {};
-  const existing = new Set(Object.values(state.orders).filter(order => order.account === input.account)
-    .map(order => order.payablePaise));
   for (let i = 0; i <= 99 - minimumOffset; i++) {
     const offset = minimumOffset + (input.start + i) % (100 - minimumOffset);
     const amount = base + offset;
     const slot = state.slots[amount];
     if (slot && releaseAt(state, slot) > input.now) continue;
-    if (!history[amount] && !existing.has(amount)) {
-      payable = amount;
-      break;
-    }
-    previouslyUsed ??= amount;
+    payable = amount;
+    break;
   }
-  payable ??= previouslyUsed;
   if (!payable) throw problem(409, 'All amounts for this rupee value are reserved. Try again later.');
   const expiresAt = input.now + CHECKOUT_WINDOW;
   state.orders[input.id] = {
     id: input.id, reference: input.reference, requestedPaise: input.amount, payablePaise: payable,
-    createdAt: input.now, expiresAt, matchUntil: expiresAt, amountReused: payable === previouslyUsed,
+    createdAt: input.now, expiresAt, matchUntil: expiresAt,
     status: 'pending', account: input.account, source: input.source ?? 'api',
     ...(input.customer && { customer: input.customer })
   };
-  history[payable] = true;
   state.slots[payable] = { id: input.id, releaseAt: expiresAt };
   state.idempotency[input.key] = { id: input.id, fingerprint: input.fingerprint };
   return { state, id: input.id, created: true };
@@ -204,14 +203,10 @@ export function paymentStore(settings, db = { get, transaction }) {
         remove(state.slots, slot => releaseAt(state, slot) <= now);
         remove(state.outbox, event => (event.deliveredAt || event.failedAt || Infinity) < now - 30 * DAY);
         const protectedOrders = new Set(Object.values(state.outbox).map(event => event.body.payment.id));
-        remove(state.orders, order => {
-          if ((order.status !== 'pending' && order.status !== 'failed') ||
-              Math.max(matchUntil(order), order.failedAt ?? 0) >= now - UNPAID_RETENTION ||
-              protectedOrders.has(order.id)) return false;
-          const history = state.usedAmounts[order.account] ??= {};
-          history[order.payablePaise] = true;
-          return true;
-        });
+        remove(state.orders, order =>
+          (order.status === 'pending' || order.status === 'failed') &&
+          Math.max(matchUntil(order), order.failedAt ?? 0) < now - UNPAID_RETENTION &&
+          !protectedOrders.has(order.id));
         remove(state.idempotency, request => !state.orders[request.id]);
         // Transaction references are retained to prevent reuse after order retention.
         return changed ? state : undefined;
@@ -230,7 +225,7 @@ function applyAlert(state, alert, settings, now) {
   }
   const candidates = Object.values(state.orders).filter(order =>
     order.account === settings.account && order.payablePaise === alert.amountPaise &&
-    start < matchUntil(order) && end >= order.createdAt && (!alert.orderId || order.id === alert.orderId)
+    start < reservationEnd(order) && end >= order.createdAt && (!alert.orderId || order.id === alert.orderId)
   );
   if (candidates.length !== 1) return { result: candidates.length ? 'ambiguous' : 'unmatched' };
   const [order] = candidates;
@@ -241,11 +236,9 @@ function applyAlert(state, alert, settings, now) {
     return { result: 'conflict', orderId: order.id };
   }
   // Rounded times can straddle either end of the reservation.
-  const outsideWindow = (alert.earliestAt ?? start) < order.createdAt || end >= matchUntil(order);
-  const reusedWithoutReference = !alert.orderId && (order.amountReused ?? usedBefore(state, order));
-  if (outsideWindow || reusedWithoutReference) {
+  if (start < order.createdAt || end >= reservationEnd(order)) {
     if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
-    order.reviewReason = outsideWindow ? 'reservation_boundary' : 'reused_amount';
+    order.reviewReason = 'reservation_boundary';
     return { result: 'ambiguous', orderId: order.id };
   }
   if (alert.reference) {
