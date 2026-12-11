@@ -42,11 +42,12 @@ export function androidAlert(input, device) {
   const amount = parseAmount(text);
   if (!amount || amount % 100 === 0) return null;
   const time = paytmTime(text);
+  // The signed post time resolves Paytm's rounded minute when the timestamps agree.
   const refined = time !== null && input.postedAt >= time && input.postedAt < time + 60_000;
   return {
     source: 'android', eventId: device + ':' + input.id, amountPaise: amount, reference: reference(text),
     orderId: checkoutReference(text), occurredAt: refined || time === null ? input.postedAt : time,
-    earliestAt: time ?? input.postedAt, precisionMs: refined || time === null ? 1 : 60_000, postTimeOnly: time === null
+    precisionMs: refined || time === null ? 1 : 60_000, postTimeOnly: time === null
   };
 }
 
