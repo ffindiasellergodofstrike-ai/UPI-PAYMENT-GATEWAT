@@ -132,7 +132,7 @@ function orderRow(order) {
       } catch (error) { toast(error.message); }
     }));
   }
-  if (state.enabled && order.verification !== 'dashboard_verified') {
+  if (state.enabled && order.status !== 'succeeded') {
     actions.append(button('Verify', () => {
       selected = order;
       $('verify-form').reset();
