@@ -36,9 +36,12 @@ async function check() {
     $('payment').hidden = true;
 
     if (order.status === 'succeeded') {
-      $('status').textContent = order.verification === 'android_notification'
-        ? 'Payment matched from your merchant’s Paytm notification.'
-        : 'Payment confirmed by the merchant.';
+      $('status').textContent = 'Payment Successful';
+      $('status').className = 'success';
+      $('reference').textContent = 'Order ' + order.reference;
+      $('payment-advice').textContent = 'Your payment is complete. Please do not pay again.';
+      $('intent').removeAttribute('href');
+      document.title = 'Payment Successful · UPI Gateway';
       $('check').hidden = true;
       done = true;
     } else if (order.status === 'detected') {
