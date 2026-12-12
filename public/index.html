@@ -93,6 +93,17 @@
 
         <section id="android-page" hidden>
           <div class="page-heading"><div><h1>Android observer</h1><p>Connect the phone that receives Paytm for Business alerts.</p></div></div>
+          <section class="panel" aria-labelledby="alert-title">
+            <header class="panel-header">
+              <div><h2 id="alert-title">Notification logs</h2><p>Latest 50 Android alerts in 48 hours · IST. A dash means Paytm time was unavailable.</p></div>
+              <button type="button" class="secondary" id="refresh-alerts">Refresh</button>
+            </header>
+            <div class="table-scroll">
+              <table><thead><tr><th>Amount</th><th>Payment</th><th>Phone</th><th>Gateway</th><th>Result</th><th>Reason</th><th>Order ID</th></tr></thead>
+              <tbody id="alert-rows"></tbody></table>
+            </div>
+            <p id="alert-summary" class="empty" role="status">Loading notifications…</p>
+          </section>
           <article class="panel documentation setup">
             <h2>Observer configuration</h2>
             <dl><dt>Gateway URL</dt><dd id="observer-origin">—</dd><dt>Device ID</dt><dd id="observer-id">—</dd></dl>
@@ -101,6 +112,7 @@
               <li>Enter the Gateway URL and Device ID above. The device ID is a label you choose.</li>
               <li>Enter the value of <code>ANDROID_OBSERVER_SECRET</code> from Vercel. The app uses it to sign incoming alerts so the gateway can authenticate the device.</li>
               <li>Tap <strong>Save observer configuration</strong> and grant notification access in Android settings.</li>
+              <li>Allow background data, unrestricted battery use and auto-start (where available) for Paytm for Business and the observer. Unlock once after reboot.</li>
             </ol>
           </article>
         </section>

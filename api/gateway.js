@@ -1,7 +1,7 @@
 import QRCode from 'qrcode';
 import { androidAlert } from '../server/alerts.mjs';
 import { fixedEqual, mac, requireBearer, secret, settings as readSettings } from '../server/config.mjs';
-import { closeSession, openSession, orderList, requireSameOrigin, requireSession } from '../server/dashboard.mjs';
+import { closeSession, openSession, observerLog, orderList, requireSameOrigin, requireSession } from '../server/dashboard.mjs';
 import { customerDetails } from '../server/customer.mjs';
 import { dbConfigured } from '../server/database.mjs';
 import { pollGmail } from '../server/gmail.mjs';
@@ -10,7 +10,7 @@ import { retryEvents, sendEvent } from '../server/webhooks.mjs';
 
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const referencePattern = /^[A-Za-z0-9_.:-]{1,100}$/;
-const dashboardActions = ['dashboard-login', 'dashboard-logout', 'dashboard-orders', 'dashboard-create',
+const dashboardActions = ['dashboard-login', 'dashboard-logout', 'dashboard-orders', 'dashboard-alerts', 'dashboard-create',
   'dashboard-link', 'dashboard-confirm', 'dashboard-fail', 'dashboard-recheck'];
 
 function payload(req) {
@@ -57,9 +57,13 @@ function readAndroid(req, data, now) {
   }
   let snapshot;
   try { snapshot = JSON.parse(data.payload); } catch { throw problem(400, 'Invalid observer payload'); }
-  const alert = snapshot && androidAlert(snapshot, device);
-  if (!alert) return null;
-  return alert;
+  const diagnostic = {};
+  const evidence = snapshot && androidAlert(snapshot, device, diagnostic);
+  if (!evidence && !diagnostic.reason) return null;
+  return {
+    source: 'android', eventId: device + ':' + snapshot.id, evidence,
+    diagnostic: { ...diagnostic, postedAt: snapshot.postedAt }
+  };
 }
 
 export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent, dbConfigured, readSettings }) {
@@ -71,7 +75,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
     try {
       if (action === 'health' && req.method === 'GET') return send(200, { ok: true, paymentsEnabled: process.env.GATEWAY_V2_ENABLED === 'true' });
       if (!dashboard && !['create', 'status', 'checkout', 'android', 'confirm', 'fail', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');
-      const read = ['cron', 'status', 'dashboard-orders'].includes(action);
+      const read = ['cron', 'status', 'dashboard-orders', 'dashboard-alerts'].includes(action);
       if (req.method !== (read ? 'GET' : 'POST')) throw problem(405, 'Method not allowed');
       const now = Date.now();
       if (dashboard) {
@@ -87,11 +91,12 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         requireSession(req, now);
       }
       const enabled = process.env.GATEWAY_V2_ENABLED === 'true';
-      if (!deps.dbConfigured() || (!enabled && !['dashboard-orders', 'cron'].includes(action))) {
+      if (!deps.dbConfigured() || (!enabled && !['dashboard-orders', 'dashboard-alerts', 'cron'].includes(action))) {
         throw problem(503, 'Gateway setup incomplete');
       }
       const settings = deps.readSettings();
       const store = deps.paymentStore(settings);
+      if (action === 'dashboard-alerts') return send(200, { alerts: observerLog(await store.alerts(), now) });
       if (action === 'dashboard-orders') {
         return send(200, { ...orderList(await store.orders(), req.query, now), paymentsEnabled: enabled,
           deviceId: process.env.ANDROID_DEVICE_ID || null });
@@ -143,7 +148,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       if (action === 'android') {
         const alert = readAndroid(req, payload(req), now);
         if (!alert) return send(200, { result: 'ignored' });
-        const result = await store.observe(alert, now);
+        const [result] = await store.observeBatch([alert], now);
         await deliver(result.eventId);
         return send(200, result);
       }

@@ -152,6 +152,7 @@ Pass the untouched request body as a Buffer. Validate the event type and find th
 | `POST /api/gateway?action=dashboard-confirm` | Same-origin merchant session, JSON `{"id":"<order ID>","reference":"<12-digit UTR>","verifiedAmount":"550.34"}`. |
 | `POST /api/gateway?action=dashboard-fail` | Same-origin merchant session, JSON `{"id":"<order ID>"}`; marks an unpaid order failed. |
 | `POST /api/gateway?action=dashboard-recheck` | Same-origin merchant session, JSON `{"id":"<order ID>"}`; rechecks eligible legacy Android evidence. |
+| `GET /api/gateway?action=dashboard-alerts` | Merchant dashboard session. Latest 50 Android results within 48 hours. Returns amounts, payment/phone/server timestamps, match reason and order ID when known. No raw notification text. |
 | `POST /api/gateway?action=android` | Android relay only. Signs `<deviceId>.<Unix seconds>.<payload JSON string>` with `ANDROID_OBSERVER_SECRET`. Body contains `deviceId` and `payload`, the exact JSON string for the Paytm snapshot. Headers are `X-Observer-Timestamp` and `X-Observer-Signature` (hex). |
 | `GET /api/gateway?action=health` | Public service check returns `ok` and `paymentsEnabled`. |
 | `GET /api/maintenance` | `Authorization: Bearer <CRON_SECRET>`. Runs Gmail polling when configured, webhook retries and expired data cleanup. |

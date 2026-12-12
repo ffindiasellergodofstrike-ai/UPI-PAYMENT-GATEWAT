@@ -111,6 +111,7 @@ export function paymentStore(settings, db = { get, transaction }) {
     },
     get(id) { return db.get(ROOT + '/orders/' + id); },
     snapshot() { return db.get(ROOT); },
+    alerts() { return db.get(ROOT + '/alerts'); },
     orders() { return db.get(ROOT + '/orders'); },
     async fail(id, now = Date.now()) {
       const result = await db.transaction(ROOT, existing => {
@@ -139,7 +140,17 @@ export function paymentStore(settings, db = { get, transaction }) {
           const key = keys[index];
           if (state.alerts[key]) return;
           const outcome = event.evidence ? applyAlert(state, event.evidence, settings, now) : { result: 'ignored' };
-          state.alerts[key] = { ...outcome, at: now };
+          const evidence = event.evidence;
+          const audit = event.source === 'android' ? {
+            source: 'android', ...event.diagnostic,
+            ...(evidence && {
+              amountPaise: evidence.amountPaise, occurredAt: evidence.occurredAt,
+              precisionMs: evidence.precisionMs, timeSource: evidence.postTimeOnly ? 'notification' : 'payment',
+              ...(evidence.paymentAt && { paymentAt: evidence.paymentAt, paymentPrecisionMs: evidence.paymentPrecisionMs }),
+              ...(evidence.postedAt && { postedAt: evidence.postedAt })
+            })
+          } : {};
+          state.alerts[key] = { ...audit, ...outcome, at: now };
           changed = true;
         });
         return changed ? state : undefined;
@@ -221,25 +232,27 @@ function applyAlert(state, alert, settings, now) {
   const start = alert.occurredAt;
   const end = start + (alert.precisionMs || 1) - 1;
   if (!Number.isSafeInteger(start) || start < now - DAY || end > now + 60_000) {
-    return { result: 'unmatched' };
+    return { result: 'unmatched', reason: 'outside_24h_or_clock_skew' };
   }
   const candidates = Object.values(state.orders).filter(order =>
     order.account === settings.account && order.payablePaise === alert.amountPaise &&
     start < reservationEnd(order) && end >= order.createdAt && (!alert.orderId || order.id === alert.orderId)
   );
-  if (candidates.length !== 1) return { result: candidates.length ? 'ambiguous' : 'unmatched' };
+  if (candidates.length !== 1) return candidates.length
+    ? { result: 'ambiguous', reason: 'multiple_reservations' }
+    : { result: 'unmatched', reason: 'no_matching_reservation' };
   const [order] = candidates;
   const referenceKey = alert.reference && digest(alert.reference);
   if ((referenceKey && state.references[referenceKey] && state.references[referenceKey].id !== order.id) ||
       (alert.reference && order.observedReference && alert.reference !== order.observedReference) ||
       (alert.reference && order.confirmedReference && alert.reference !== order.confirmedReference)) {
-    return { result: 'conflict', orderId: order.id };
+    return { result: 'conflict', reason: 'reference_conflict', orderId: order.id };
   }
   // Rounded times can straddle either end of the reservation.
   if (start < order.createdAt || end >= reservationEnd(order)) {
     if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
     order.reviewReason = 'reservation_boundary';
-    return { result: 'ambiguous', orderId: order.id };
+    return { result: 'ambiguous', reason: 'reservation_boundary', orderId: order.id };
   }
   if (alert.reference) {
     state.references[referenceKey] = { id: order.id, at: now };

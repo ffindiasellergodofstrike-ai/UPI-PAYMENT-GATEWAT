@@ -9,12 +9,14 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
 
 import org.json.JSONObject;
 
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.Map;
 import java.util.concurrent.Future;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
@@ -23,9 +25,29 @@ import javax.net.ssl.HttpsURLConnection;
 
 public class DeliveryJob extends JobService {
     private static final int JOB_ID = 24058;
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    // Serialize foreground attempts and persisted retries so both can safely
+    // drain the same queue. A stopped JobService must not cancel new alerts.
+    private static final ExecutorService executor = Executors.newSingleThreadExecutor();
     private Future<?> work;
     private JobParameters active;
+
+    static void deliverNow(Context context, String id) {
+        Context app = context.getApplicationContext();
+        schedule(app);
+        // A notification callback may be the only time the CPU is awake.
+        // Never wake the screen or wait for the network on the listener thread.
+        PowerManager.WakeLock lock = app.getSystemService(PowerManager.class)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "UPIObserver:delivery");
+        lock.setReferenceCounted(false);
+        lock.acquire(25_000);
+        executor.execute(() -> {
+            try {
+                deliverOne(app, id);
+            } finally {
+                lock.release();
+            }
+        });
+    }
 
     static void schedule(Context context) {
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
@@ -40,19 +62,9 @@ public class DeliveryJob extends JobService {
         work = executor.submit(() -> {
             boolean retry = false;
             SharedPreferences queue = ObserverStorage.queue(this);
-            for (Map.Entry<String, ?> item : queue.getAll().entrySet()) {
+            for (String id : queue.getAll().keySet()) {
                 if (Thread.currentThread().isInterrupted()) return;
-                try {
-                    String original = (String) item.getValue();
-                    JSONObject event = new JSONObject(original);
-                    if (event.getLong("postedAt") >= System.currentTimeMillis() - 86_400_000L && !send(original)) {
-                        retry = true;
-                        continue;
-                    }
-                    queue.edit().remove(item.getKey()).apply();
-                } catch (Exception error) {
-                    retry = true;
-                }
+                if (!deliverOne(this, id)) retry = true;
             }
             final boolean deliveryFailed = retry;
             new Handler(Looper.getMainLooper()).post(() -> {
@@ -70,13 +82,26 @@ public class DeliveryJob extends JobService {
         return true;
     }
 
-    @Override public void onDestroy() {
-        executor.shutdownNow();
-        super.onDestroy();
+    private static boolean deliverOne(Context context, String id) {
+        SharedPreferences queue = ObserverStorage.queue(context);
+        String original = queue.getString(id, null);
+        if (original == null) return true;
+        SharedPreferences config = ObserverStorage.config(context);
+        try {
+            long posted = new JSONObject(original).getLong("postedAt");
+            String result = posted < System.currentTimeMillis() - 86_400_000L
+                ? "expired locally" : send(config, original);
+            config.edit().putString("lastResult", result).putLong("lastAt", System.currentTimeMillis()).apply();
+            queue.edit().remove(id).apply();
+            return true;
+        } catch (Exception error) {
+            config.edit().putString("lastResult", "Delivery pending · check network and configuration")
+                .putLong("lastAt", System.currentTimeMillis()).apply();
+            return false;
+        }
     }
 
-    private boolean send(String original) throws Exception {
-        SharedPreferences config = ObserverStorage.config(this);
+    private static String send(SharedPreferences config, String original) throws Exception {
         String origin = config.getString("origin", "");
         String device = config.getString("device", "");
         String timestamp = Long.toString(System.currentTimeMillis() / 1000);
@@ -96,7 +121,26 @@ public class DeliveryJob extends JobService {
             conn.setRequestProperty("X-Observer-Signature", signature);
             try (java.io.OutputStream stream = conn.getOutputStream()) { stream.write(bytes); }
             int status = conn.getResponseCode();
-            return status >= 200 && status < 300;
+            if (status < 200 || status >= 300) throw new java.io.IOException("Delivery failed");
+            try (InputStream stream = conn.getInputStream()) {
+                ByteArrayOutputStream response = new ByteArrayOutputStream();
+                byte[] buffer = new byte[1024];
+                int count;
+                while ((count = stream.read(buffer)) != -1) {
+                    if (response.size() + count > 8192) throw new java.io.IOException("Oversize response");
+                    response.write(buffer, 0, count);
+                }
+                JSONObject ack = new JSONObject(response.toString("UTF-8"));
+                String result = ack.getString("result");
+                // The server deduplicates terminal outcomes by notification ID.
+                // Replaying an unmatched receipt cannot change its decision.
+                switch (result) {
+                    case "succeeded": case "already_succeeded": case "detected":
+                    case "conflict": case "unmatched": case "ambiguous": case "ignored":
+                        return result + (ack.has("reason") ? " · " + ack.optString("reason") : "");
+                    default: throw new java.io.IOException("Missing gateway acknowledgement");
+                }
+            }
         } finally {
             conn.disconnect();
         }

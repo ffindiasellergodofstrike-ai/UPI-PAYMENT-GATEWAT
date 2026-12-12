@@ -102,3 +102,4 @@ dialog .error { margin: 10px 0 0; }
 .customer-cell { max-width: 255px; white-space: normal; overflow-wrap: anywhere; }
 .customer-cell strong,.customer-cell small { display: block; }
 .customer-cell small { margin-top: 2px; color: var(--muted); }
+#android-page .setup { margin-top: 20px; }
