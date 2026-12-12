@@ -618,3 +618,105 @@ test('a signed notification posted inside the first reserved minute uses its pre
   assert.equal((await store.observe(alert, now)).result, 'succeeded');
   assert.equal((await store.get(order.id)).reviewReason, undefined);
 });
+
+const ist = clock => Date.parse('2026-12-12T' + clock + '+05:30');
+function lockedNotification(overrides = {}) {
+  return snapshot('', {
+    title: '₹599.54 Example से प्राप्त हुआ', text: 'Received on 12 Dec 2026, 01:46:30 PM',
+    postedAt: ist('13:51:09'), ...overrides
+  });
+}
+
+test('Paytm Business mixed language, seconds, Hindi minute and IST noon/midnight', () => {
+  for (const [text, time, precision] of [
+    ['Received on 12 Dec 2026, 03:10:30 PM', '15:10:30', 1000],
+    ['Received on 12 Dec 2026, 12:01:04 AM', '00:01:04', 1000],
+    ['Received on 12 Dec 2026 12:01:04 PM', '12:01:04', 1000],
+    ['12 Dec 2026 03:10 PM को प्राप्त हुआ', '15:10:00', 60000],
+    ['12 Dec 2026 03:10 PM को प्राप्त हुआ\nReceived on 12 Dec 2026, 03:10:30 PM', '15:10:30', 1000]
+  ]) {
+    const alert = androidAlert(lockedNotification({ text, postedAt: ist('15:16:00') }), 'device');
+    assert.equal(alert.amountPaise, 59954);
+    assert.equal(alert.occurredAt, ist(time));
+    assert.equal(alert.precisionMs, precision);
+    assert.equal(alert.postTimeOnly, false);
+  }
+});
+
+test('reject invalid and conflicting payment times, refunds, untrusted packages and whole rupees', () => {
+  for (const text of [
+    'Received on 31 Feb 2026, 01:46:30 PM', 'Received on 12 Dec 2026, 01:46:65 PM',
+    'Received on 12 Dec 2026, 13:46:30 PM', 'Received on 12 Dec 2026, 01:46:30 PM\nReceived on 12 Dec 2026, 01:47:30 PM',
+    'रिफंड 12 Dec 2026 01:46 PM को प्राप्त हुआ', 'भुगतान अनुरोध प्राप्त हुआ',
+    '₹599.65 Received on 12 Dec 2026, 01:46:30 PM'
+  ]) assert.equal(androidAlert(lockedNotification({ text }), 'phone'), null);
+  assert.equal(androidAlert(lockedNotification({ packageName: 'test' }), 'phone'), null);
+  assert.equal(androidAlert(lockedNotification({ title: '₹1.00 Example से प्राप्त हुआ' }), 'phone'), null);
+});
+
+test('signed locked-phone receipt matches expired original QR, not the reused amount, and sends one webhook', async t => {
+  const now = ist('13:51:10');
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const db = memoryDatabase();
+  const settings = { ...config, autoConfirm: true };
+  const store = paymentStore(settings, db);
+  for (const [id, start] of [['original', '13:44:15'], ['replacement', '13:50:00']]) {
+    await db.transaction('checkoutV2', state => reserve(state, {
+      account: settings.account, key: id, reference: id, id, amount: 59900,
+      fingerprint: id, start: 53, now: ist(start)
+    }).state);
+  }
+  assert.equal(view(await store.get('original'), now).status, 'expired');
+  const dispatched = [];
+  const handler = gateway({
+    paymentStore: () => store, dbConfigured: () => true, readSettings: () => settings,
+    sendEvent: (store, cfg, eventId, at) => sendEvent(store, cfg, eventId, at, async (_, options) => {
+      dispatched.push(JSON.parse(options.body));
+      return { ok: true };
+    })
+  });
+  const send = notification => {
+    const deviceId = process.env.ANDROID_DEVICE_ID;
+    const timestamp = String(now / 1000);
+    const payload = JSON.stringify(notification);
+    return request(handler, 'android', 'POST', {
+      body: { deviceId, payload },
+      headers: { 'x-observer-timestamp': timestamp, 'x-observer-signature':
+        mac(process.env.ANDROID_OBSERVER_SECRET, deviceId + '.' + timestamp + '.' + payload) }
+    });
+  };
+  assert.equal((await send(lockedNotification())).json.result, 'succeeded');
+  assert.equal((await send(lockedNotification())).json.orderId, 'original');
+  const copy = lockedNotification({ id: 'b'.repeat(64), text: '12 Dec 2026 01:46 PM को प्राप्त हुआ' });
+  assert.equal((await send(copy)).json.result, 'already_succeeded');
+  assert.equal((await store.get('replacement')).status, 'pending');
+  assert.deepEqual(dispatched.map(event => [event.type, event.payment.id]), [['payment.succeeded', 'original']]);
+  const unmatched = await send(lockedNotification({ id: 'c'.repeat(64), title: '₹599.55 Example से प्राप्त हुआ' }));
+  assert.equal(unmatched.json.reason, 'no_matching_reservation');
+  const ignored = await send(lockedNotification({ id: 'd'.repeat(64), title: '₹1.00 Example से प्राप्त हुआ' }));
+  assert.equal(ignored.json.reason, 'whole_rupees');
+  assert.equal((await request(handler, 'dashboard-alerts', 'GET')).status, 401);
+  const browser = { host: 'gateway.example.test', origin: 'https://gateway.example.test' };
+  const login = await request(handler, 'dashboard-login', 'POST', { headers: browser, body: { key: 'admin-' + key } });
+  const headers = { cookie: login.headers['set-cookie'].split(';')[0] };
+  const rows = (await request(handler, 'dashboard-alerts', 'GET', { headers })).json.alerts;
+  assert.equal(rows.length, 4);
+  assert.doesNotMatch(JSON.stringify(await store.alerts()), /Example|Received on|प्राप्त/);
+  const row = rows.find(item => item.result === 'unmatched');
+  assert.equal(row.amount, '599.55');
+  assert.equal(row.paymentAt, ist('13:46:30'));
+  assert.equal(row.postedAt, ist('13:51:09'));
+  assert.equal(row.at, now);
+});
+
+test('Hindi minute overlapping two QRs goes to review even if reposted inside that minute', async () => {
+  const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
+  for (const start of ['13:41:15', '13:46:15']) {
+    await store.create({ ...orderInput(start, ist(start)), amount: 59999 });
+  }
+  const alert = androidAlert(lockedNotification({
+    title: '₹599.99 Test से प्राप्त हुआ', text: '12 Dec 2026 01:46 PM को प्राप्त हुआ', postedAt: ist('13:46:37')
+  }), 'test');
+  assert.equal((await store.observe(alert, ist('13:51:10'))).result, 'ambiguous');
+  assert.deepEqual(await store.outbox(), {});
+});

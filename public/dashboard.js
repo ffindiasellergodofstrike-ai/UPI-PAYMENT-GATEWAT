@@ -31,6 +31,7 @@ function showMessage(id, message = '') {
 
 function loginVisible(show) {
   state.signedIn = !show;
+  if (show) $('alert-rows').replaceChildren();
   $('login').hidden = !show;
   $('workspace').hidden = show;
 }
@@ -59,6 +60,34 @@ function renderOrders(result) {
   $('empty').hidden = orders.length > 0;
   $('order-rows').replaceChildren(...orders.map(orderRow));
 }
+
+const logTime = new Intl.DateTimeFormat('en-IN', {
+  day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit',
+  second: '2-digit', timeZone: 'Asia/Kolkata', hour12: true
+});
+let logRequest = 0;
+async function refreshAlerts() {
+  const seq = ++logRequest;
+  try {
+    const { alerts } = await request('dashboard-alerts');
+    if (!state.signedIn || seq !== logRequest) return;
+    $('alert-rows').replaceChildren(...alerts.map(alert => {
+      const row = document.createElement('tr');
+      row.insertCell().textContent = alert.amount ? currency.format(alert.amount) : '—';
+      row.insertCell().textContent = alert.paymentAt
+        ? (alert.precisionMs === 60000 ? time : logTime).format(alert.paymentAt) : '—';
+      for (const at of [alert.postedAt, alert.at]) row.insertCell().textContent = at ? logTime.format(at) : '—';
+      row.insertCell().textContent = alert.result.replaceAll('_', ' ');
+      row.insertCell().textContent = alert.reason?.replaceAll('_', ' ') || '—';
+      row.insertCell().textContent = alert.orderId || '—';
+      return row;
+    }));
+    showMessage('alert-summary', alerts.length ? '' : 'No recent observer notifications.');
+  } catch (error) {
+    if (seq === logRequest) showMessage('alert-summary', error.message);
+  }
+}
+$('refresh-alerts').addEventListener('click', refreshAlerts);
 
 function orderRow(order) {
   const row = document.createElement('tr');
@@ -139,6 +168,7 @@ async function refresh(page = state.page) {
     if (seq !== state.refresh) return;
     loginVisible(false);
     renderOrders(result);
+    if (!$('android-page').hidden) void refreshAlerts();
   } catch (error) {
     if (seq !== state.refresh) return;
     if (!state.signedIn || error.status === 401) {
@@ -251,6 +281,7 @@ for (const item of document.querySelectorAll('[data-page]')) {
       else button.removeAttribute('aria-current');
       $(button.dataset.page + '-page').hidden = button !== item;
     }
+    if (item.dataset.page === 'android') void refreshAlerts();
   });
 }
 $('observer-origin').textContent = location.origin;
