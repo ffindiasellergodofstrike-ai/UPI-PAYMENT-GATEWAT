@@ -40,7 +40,7 @@ export function requireSession(req, now = Date.now()) {
   }
 }
 
-export function orderList(orders, query, now) {
+export function matchingOrders(orders, query, now) {
   const validStatuses = ['all', 'pending', 'detected', 'succeeded', 'expired', 'failed'];
   const status = query.status ?? 'all';
   const page = Number(query.page ?? 1);
@@ -65,6 +65,11 @@ export function orderList(orders, query, now) {
       [order.id, order.reference, order.utr, order.customer?.name, order.customer?.mobile, order.customer?.email].some(value => value?.toLowerCase().includes(needle));
   });
   counts.all = all.length;
+  return { filtered, counts, collectedPaise, page };
+}
+
+export function orderList(orders, query, now) {
+  const { filtered, counts, collectedPaise, page } = matchingOrders(orders, query, now);
   const pageSize = 15;
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const current = Math.min(page, pages);

@@ -147,6 +147,7 @@ Pass the untouched request body as a Buffer. Validate the event type and find th
 | `POST /api/gateway?action=dashboard-login` | Same-origin JSON `{"key":"<GATEWAY_ADMIN_KEY>"}`, returns an HttpOnly merchant session cookie valid for up to two hours. |
 | `POST /api/gateway?action=dashboard-logout` | Same-origin POST clears the session cookie. |
 | `GET /api/gateway?action=dashboard-orders` | Merchant session. Optional `status`, `search` and one-based `page` query fields. Search includes order references, UTRs and customer fields. |
+| `POST /api/dashboard-export` | Same-origin merchant session. Send JSON with `report` (orders or customers) and `format` (xlsx or csv). Optional `search` and `status` work as for dashboard orders. Include both `from` and `to` as `YYYY-MM-DD` for inclusive order creation dates in IST, or omit both for all retained dates. Returns a file attachment with `X-Export-Count` across all pages. Empty selections return 404. For files over 4.5 MB, narrow the date range and retry. |
 | `POST /api/gateway?action=dashboard-create` | Same-origin merchant session, create payload and `Idempotency-Key` as above. |
 | `POST /api/gateway?action=dashboard-link` | Same-origin merchant session, JSON `{"id":"<order ID>"}`; returns checkout display fields. |
 | `POST /api/gateway?action=dashboard-confirm` | Same-origin merchant session, JSON `{"id":"<order ID>","reference":"<12-digit UTR>","verifiedAmount":"550.34"}`. |

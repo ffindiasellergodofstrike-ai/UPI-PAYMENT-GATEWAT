@@ -12,6 +12,7 @@
     "test": "node --test"
   },
   "dependencies": {
-    "qrcode": "1.5.4"
+    "qrcode": "1.5.4",
+    "write-excel-file": "4.1.1"
   }
 }
