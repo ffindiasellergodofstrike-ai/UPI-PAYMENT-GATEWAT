@@ -12,6 +12,10 @@ Set `PAYTM_UPI_ID` to the verified receiving VPA for your Paytm for Business acc
 
 Open the gateway URL and sign in with `GATEWAY_ADMIN_KEY` from your Vercel Production environment. Create a payment link and share its checkout URL or QR from the Payments tab. Both dashboard and API orders appear here. Use **Verify** after finding the transaction in Paytm for Business or the bank record. Enter the exact amount and UTR. The dashboard never exposes the API or Android secrets. The **Developers** tab shows how to integrate order creation, status polling and webhooks.
 
+Use **Payments → Export data** to download an Excel workbook or UTF-8 CSV. Choose **Orders** for one row per order, including any customer details, or **Customers** for the latest matching name and email per mobile number, order count and last order time. The customer report skips orders without a mobile number. Excel keeps phone numbers and UTRs as text.
+
+Choose the last 7 days, 10 days, 1 month, 3 months, custom dates or all available dates. The dates include both endpoints and use order creation time in IST. Exports cover every matching page and start with the current search and status filters. Only retained records are available. Keep these files private as they may contain personal data.
+
 New QR codes, UPI buttons and their amount reservations expire five minutes after order creation. The amount can be issued again immediately. A queued Android alert can still match the original reservation using its payment timestamp or notification post time. Previously issued orders keep the timestamps saved when they were created. The maintenance job deletes unpaid expired and manually failed orders after seven days. Successful orders and records awaiting payment verification remain in Firebase. Paid records written by earlier versions under other database paths are unaffected. The live dashboard shows orders from this gateway's `checkoutV2` subtree.
 
 ## Storefront integration

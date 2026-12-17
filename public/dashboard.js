@@ -1,3 +1,5 @@
+import { exportDates } from './export-dates.js';
+
 const $ = id => document.getElementById(id);
 const currency = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
 const time = new Intl.DateTimeFormat('en-IN', {
@@ -31,7 +33,14 @@ function showMessage(id, message = '') {
 
 function loginVisible(show) {
   state.signedIn = !show;
-  if (show) $('alert-rows').replaceChildren();
+  if (show) {
+    $('alert-rows').replaceChildren();
+    $('order-rows').replaceChildren();
+    $('export-modal').close();
+    $('export-form').reset();
+    $('filters').reset();
+    $('modal').close();
+  }
   $('login').hidden = !show;
   $('workspace').hidden = show;
 }
@@ -49,6 +58,9 @@ function renderOrders(result) {
   state.page = page;
   state.pages = pages;
   setGateway(result.paymentsEnabled);
+  $('today').textContent = new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' }) + ' IST';
+  $('order-count').textContent = counts[$('filters').elements.status.value];
+  $('order-count').hidden = Boolean($('filters').elements.search.value.trim());
   $('collected').textContent = currency.format(collectedAmount);
   $('pending-count').textContent = counts.pending;
   $('detected-count').textContent = counts.detected;
@@ -71,6 +83,7 @@ async function refreshAlerts() {
   try {
     const { alerts } = await request('dashboard-alerts');
     if (!state.signedIn || seq !== logRequest) return;
+    const headers = $('alert-rows').closest('table').tHead.rows[0].cells;
     $('alert-rows').replaceChildren(...alerts.map(alert => {
       const row = document.createElement('tr');
       row.insertCell().textContent = alert.amount ? currency.format(alert.amount) : '—';
@@ -80,6 +93,9 @@ async function refreshAlerts() {
       row.insertCell().textContent = alert.result.replaceAll('_', ' ');
       row.insertCell().textContent = alert.reason?.replaceAll('_', ' ') || '—';
       row.insertCell().textContent = alert.orderId || '—';
+      Array.from(row.cells).forEach((cell, index) => {
+        cell.dataset.label = headers[index].textContent;
+      });
       return row;
     }));
     showMessage('alert-summary', alerts.length ? '' : 'No recent observer notifications.');
@@ -100,7 +116,7 @@ function orderRow(order) {
     const name = document.createElement('strong');
     name.textContent = order.customer.name;
     const contact = document.createElement('small');
-    contact.textContent = order.customer.mobile + ' · ' + order.customer.email;
+    contact.append(order.customer.mobile, document.createElement('br'), order.customer.email);
     customer.append(name, contact);
   } else {
     customer.textContent = '—';
@@ -156,6 +172,7 @@ function button(label, click) {
   el.type = 'button';
   el.className = 'secondary';
   el.textContent = label;
+  if (label === 'Mark failed') el.dataset.action = 'fail';
   el.addEventListener('click', click);
   return el;
 }
@@ -228,6 +245,92 @@ function onSubmit(id, errorId, fn) {
   });
 }
 
+const exportForm = $('export-form');
+const fields = exportForm.elements;
+const exportModal = $('export-modal');
+let download;
+fields.status.replaceChildren(...Array.from($('filters').elements.status.options, option => option.cloneNode(true)));
+
+function updatePeriod() {
+  const period = fields.period.value;
+  const all = period === 'all';
+  $('export-dates').hidden = all;
+  fields.from.disabled = fields.to.disabled = all;
+  const { from, to } = exportDates(period);
+  fields.from.max = fields.to.max = to;
+  if (period !== 'custom') {
+    fields.from.value = from;
+    fields.to.value = to;
+  }
+}
+
+function describeExport() {
+  $('report-hint').textContent = fields.report.value === 'orders'
+    ? 'One row per order, including name, mobile and email when provided.'
+    : 'One row per mobile number, with the latest matching name and email. Orders without contacts are skipped.';
+  $('download-label').textContent = download ? 'Preparing file…' :
+    fields.format.value === 'xlsx' ? 'Download Excel' : 'Download CSV';
+}
+
+$('export').addEventListener('click', () => {
+  exportForm.reset();
+  fields.search.value = $('filters').elements.search.value.trim();
+  $('export-search').hidden = !fields.search.value;
+  fields.status.value = $('filters').elements.status.value;
+  showMessage('export-error');
+  updatePeriod();
+  describeExport();
+  exportModal.showModal();
+});
+fields.period.addEventListener('change', updatePeriod);
+$('export-dates').addEventListener('input', () => { fields.period.value = 'custom'; });
+exportForm.addEventListener('change', () => {
+  showMessage('export-error');
+  describeExport();
+});
+$('close-export').addEventListener('click', () => exportModal.close());
+exportModal.addEventListener('close', () => download?.abort());
+
+onSubmit('export-form', 'export-error', async ({ period, ...options }) => {
+  download = new AbortController();
+  describeExport();
+  try {
+    const response = await fetch('/api/dashboard-export', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, credentials: 'same-origin',
+      cache: 'no-store', body: JSON.stringify(options), signal: download.signal
+    });
+    if (response.status === 401) {
+      state.refresh++;
+      loginVisible(true);
+      showMessage('login-error', 'Session expired. Sign in to export again.');
+      return;
+    }
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error || 'Could not export data. Please try again.');
+    }
+    const filename = response.headers.get('content-disposition')?.match(/filename="([\w.-]+)"/)?.[1];
+    if (!filename) throw new Error('No download received. Please try again.');
+    const file = await response.blob();
+    if (!exportModal.open || !state.signedIn || download.signal.aborted) return;
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(file);
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+    exportModal.close();
+    const count = response.headers.get('x-export-count');
+    toast('Exported ' + count + ' ' + (count === '1' ? options.report.slice(0, -1) : options.report));
+  } catch (error) {
+    if (error.name !== 'AbortError') throw error;
+  } finally {
+    download = null;
+    describeExport();
+  }
+});
+
 onSubmit('login-form', 'login-error', async data => {
   await request('dashboard-login', { data });
   $('login-form').reset();
@@ -237,7 +340,6 @@ $('logout').addEventListener('click', async () => {
   try {
     await request('dashboard-logout', { data: {} });
     state.refresh++;
-    $('order-rows').replaceChildren();
     loginVisible(true);
   } catch (error) { toast(error.message); }
 });

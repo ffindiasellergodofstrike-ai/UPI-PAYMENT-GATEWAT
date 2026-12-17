@@ -11,7 +11,7 @@
 <body>
   <section class="login" id="login" hidden>
     <div class="login-intro">
-      <div class="brand"><span class="brand-mark">↗</span> UPI Gateway</div>
+      <div class="brand"><span class="brand-mark"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13M4 12l7-7"/></svg></span> UPI Gateway</div>
       <h1>Manage your UPI<br>payments.</h1>
       <p>Create payment links, review incoming orders, and connect your storefront from one workspace.</p>
     </div>
@@ -21,7 +21,7 @@
         <p>Enter the dashboard key configured in Vercel.</p>
         <label for="admin-key">Dashboard key</label>
         <input id="admin-key" type="password" name="key" required autocomplete="current-password">
-        <button type="submit" class="primary">Open dashboard <span aria-hidden="true">↗</span></button>
+        <button type="submit" class="primary">Open dashboard <span aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13M4 12l7-7"/></svg></span></button>
         <p id="login-error" class="error" role="alert" hidden></p>
       </form>
     </div>
@@ -29,36 +29,39 @@
 
   <div id="workspace" class="workspace" hidden>
     <aside class="sidebar">
-      <div class="brand"><span class="brand-mark">↗</span><span>UPI Gateway<small>Merchant workspace</small></span></div>
+      <div class="brand"><span class="brand-mark"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13M4 12l7-7"/></svg></span><span>UPI Gateway<small>Merchant workspace</small></span></div>
       <nav aria-label="Dashboard navigation">
-        <button type="button" data-page="orders" aria-current="page"><span aria-hidden="true">▤</span> Payments</button>
-        <button type="button" data-page="developers"><span aria-hidden="true">⌘</span> Developers</button>
-        <button type="button" data-page="android"><span aria-hidden="true">◉</span> Android observer</button>
+        <button type="button" data-page="orders" aria-current="page"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM2 10h20M6 15h4"/></svg> Payments</button>
+        <button type="button" data-page="developers"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg> Developers</button>
+        <button type="button" data-page="android"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2h10a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1ZM11 18h2"/></svg> <span>Android<span class="wide"> observer</span></span></button>
       </nav>
-      <button id="logout" class="sign-out" type="button">Sign out</button>
+      <button id="logout" class="sign-out" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/></svg> Sign out</button>
     </aside>
     <main class="main">
-      <header class="topbar"><span>Merchant console</span><span id="gateway-state" class="pill">Connecting</span></header>
+      <header class="topbar"><span class="date"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM3 10h18M8 3v4m8-4v4"/></svg><span id="today"></span></span><span id="gateway-state" class="pill">Connecting</span></header>
       <div class="content">
         <section id="orders-page">
           <div class="page-heading">
-            <div><h1>Payments</h1><p>Create a payment link and track its status.</p></div>
-            <button type="button" id="new-link" class="primary" disabled>＋ New payment link</button>
+            <div><h1>Payments</h1></div>
+            <div class="heading-actions">
+              <button type="button" id="export" class="secondary"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg> <span>Export<span class="wide"> data</span></span></button>
+              <button type="button" id="new-link" class="primary" disabled><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg> New payment link</button>
+            </div>
           </div>
           <p id="notice" class="notice" role="status" hidden></p>
           <div class="metrics" aria-label="Order totals">
-            <article><p>Total collected</p><strong id="collected">—</strong><small>Successful payments</small></article>
-            <article><p>Pending</p><strong id="pending-count">—</strong><small>Awaiting payment</small></article>
-            <article><p>Detected</p><strong id="detected-count">—</strong><small>Awaiting verification</small></article>
-            <article><p>Successful</p><strong id="success-count">—</strong><small>Retained in Firebase</small></article>
+            <article class="total"><p><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14M5 10h14M7 5h3a5 5 0 0 1 0 10H6l8 7"/></svg>Total collected</p><strong id="collected">—</strong><small>All successful payments</small></article>
+            <article class="pending"><p><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2"/></svg>Pending</p><strong id="pending-count">—</strong><small>Awaiting payment</small></article>
+            <article class="detected"><p><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V4h5m8 0h5v5m0 6v5h-5M8 20H3v-5m0-3h18"/></svg>Detected</p><strong id="detected-count">—</strong><small>Awaiting verification</small></article>
+            <article class="successful"><p><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM8 12l3 3 5-6"/></svg>Successful</p><strong id="success-count">—</strong><small>Payment confirmed</small></article>
           </div>
           <section class="panel" aria-labelledby="order-heading">
             <header class="panel-header">
-              <div><h2 id="order-heading">Orders</h2><p>Dashboard and API payments</p></div>
-              <button type="button" id="refresh" class="secondary">Refresh</button>
+              <h2 id="order-heading">Orders <span id="order-count"></span></h2>
+              <button type="button" id="refresh" class="secondary"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/></svg> Refresh</button>
             </header>
             <form id="filters" class="filters">
-              <input name="search" type="search" maxlength="100" placeholder="Search order, customer or UTR" aria-label="Search orders">
+              <input name="search" type="search" maxlength="100" placeholder="Order, customer or UTR" aria-label="Search orders">
               <select name="status" aria-label="Filter by status">
                 <option value="all">All statuses</option><option value="pending">Pending</option><option value="detected">Detected</option>
                 <option value="succeeded">Successful</option><option value="expired">Expired</option><option value="failed">Failed</option>
@@ -66,7 +69,7 @@
               <button type="submit" class="secondary">Search</button>
             </form>
             <div class="table-scroll">
-              <table><thead><tr><th>Reference</th><th>Customer</th><th>Payable</th><th>Status</th><th>Source</th><th>Created</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody id="order-rows"></tbody></table>
+              <table><thead><tr><th>Reference</th><th>Customer</th><th>Payable</th><th>Status</th><th>Source</th><th>Created (IST)</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody id="order-rows"></tbody></table>
             </div>
             <p id="empty" class="empty" hidden>No orders match this view.</p>
             <footer class="pager"><span id="page-summary">Page 1 of 1</span><div><button id="prev" type="button" class="secondary" disabled>Previous</button><button id="next" type="button" class="secondary" disabled>Next</button></div></footer>
@@ -96,7 +99,7 @@
           <section class="panel" aria-labelledby="alert-title">
             <header class="panel-header">
               <div><h2 id="alert-title">Notification logs</h2><p>Latest 50 Android alerts in 48 hours · IST. A dash means Paytm time was unavailable.</p></div>
-              <button type="button" class="secondary" id="refresh-alerts">Refresh</button>
+              <button type="button" class="secondary" id="refresh-alerts"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/></svg> Refresh</button>
             </header>
             <div class="table-scroll">
               <table><thead><tr><th>Amount</th><th>Payment</th><th>Phone</th><th>Gateway</th><th>Result</th><th>Reason</th><th>Order ID</th></tr></thead>
@@ -120,6 +123,43 @@
       </div>
     </main>
   </div>
+
+  <dialog id="export-modal" aria-labelledby="export-title">
+    <header class="dialog-header">
+      <h2 id="export-title">Export data</h2>
+      <button type="button" id="close-export" class="secondary" aria-label="Close export">×</button>
+    </header>
+    <form id="export-form">
+      <div class="pair">
+        <label>Report<select name="report">
+          <option value="orders">Orders</option><option value="customers">Customers</option>
+        </select></label>
+        <label>File format<select name="format">
+          <option value="xlsx">Excel (.xlsx)</option><option value="csv">CSV (.csv)</option>
+        </select></label>
+      </div>
+      <p class="hint" id="report-hint"></p>
+      <label>Order creation date (IST)
+        <select name="period">
+          <option value="7d">Last 7 days</option>
+          <option value="10d">Last 10 days</option>
+          <option value="1m">Last 1 month</option>
+          <option value="3m">Last 3 months</option>
+          <option value="custom">Custom dates</option>
+          <option value="all">All available dates</option>
+        </select>
+      </label>
+      <div id="export-dates" class="pair">
+        <label>From<input type="date" name="from" required></label>
+        <label>Through<input type="date" name="to" required></label>
+      </div>
+      <label>Payment status<select name="status"></select></label>
+      <label id="export-search" hidden>Search filter<input name="search" type="search" maxlength="100"></label>
+      <p class="hint">Includes all matching pages. Unpaid expired and failed orders are removed after 7 days.</p>
+      <p id="export-error" class="error" role="alert" hidden></p>
+      <button type="submit" class="primary"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg> <span id="download-label">Download Excel</span></button>
+    </form>
+  </dialog>
 
   <dialog id="modal" aria-labelledby="modal-title">
     <header class="dialog-header"><h2 id="modal-title">Payment link</h2><button type="button" id="close-modal" class="secondary" aria-label="Close dialog">×</button></header>
