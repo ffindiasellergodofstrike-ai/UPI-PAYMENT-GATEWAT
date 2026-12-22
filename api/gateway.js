@@ -25,6 +25,21 @@ function payload(req) {
   return data;
 }
 
+// Garena Shop polls its own orders. It has no access to the other merchant's data.
+function merchantSource(req) {
+  const shopKey = secret('GARENA_SHOP_API_KEY', false);
+  if (shopKey && fixedEqual(req.headers.authorization, 'Bearer ' + shopKey)) return 'garena-shop';
+  requireBearer(req, 'GATEWAY_API_KEY');
+  return 'api';
+}
+
+async function merchantOrder(req, store, id) {
+  const source = merchantSource(req);
+  const order = await getOrder(store, id);
+  if ((order.source === 'garena-shop') !== (source === 'garena-shop')) throw problem(404, 'Order not found');
+  return order;
+}
+
 function checkoutToken(id) {
   return mac(secret('GATEWAY_SIGNING_SECRET'), 'checkout-v2:' + id);
 }
@@ -129,13 +144,16 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         });
       }
       if (action === 'status') {
-        requireBearer(req, 'GATEWAY_API_KEY');
-        return send(200, merchantView(await getOrder(store, req.query.id), now));
+        const order = await merchantOrder(req, store, req.query.id);
+        if (order.source === 'garena-shop') {
+          return send(200, req.query.qr === '1' ? await paymentInstructions(order, settings) : view(order, now));
+        }
+        return send(200, merchantView(order, now));
       }
       if (action === 'fail') {
-        requireBearer(req, 'GATEWAY_API_KEY');
         const data = payload(req);
-        const order = await getOrder(store, data.id);
+        const order = await merchantOrder(req, store, data.id);
+        if (order.source === 'garena-shop' && data.reference !== order.reference) throw problem(409, 'Order mismatch');
         return send(200, view(await store.fail(order.id, now), now));
       }
       if (action === 'checkout') {
@@ -165,7 +183,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         return send(200, view(order));
       }
 
-      if (!dashboard) requireBearer(req, 'GATEWAY_API_KEY');
+      const source = dashboard ? 'dashboard' : merchantSource(req);
       secret('GATEWAY_SIGNING_SECRET');
       const data = payload(req);
       const key = req.headers['idempotency-key'];
@@ -175,8 +193,9 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       }
       const customer = customerDetails(data.customer);
       const { order, created } = await store.create({
-        key, reference: data.reference, amount: amountPaise(data.amount), customer, now,
-        source: dashboard ? 'dashboard' : 'api'
+        // Slash is outside the public idempotency key alphabet.
+        key: source === 'garena-shop' ? 'garena-shop/' + key : key,
+        reference: data.reference, amount: amountPaise(data.amount), customer, now, source
       });
       return send(created ? 201 : 200, {
         ...await paymentInstructions(order, settings), customer: order.customer ?? null

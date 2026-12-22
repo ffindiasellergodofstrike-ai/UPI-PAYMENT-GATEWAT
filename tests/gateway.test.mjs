@@ -720,3 +720,40 @@ test('Hindi minute overlapping two QRs goes to review even if reposted inside th
   assert.equal((await store.observe(alert, ist('13:51:10'))).result, 'ambiguous');
   assert.deepEqual(await store.outbox(), {});
 });
+
+test('Garena Shop uses separate credentials, IDs and polling, with no cross-store webhook', async () => {
+  const store = paymentStore(config, memoryDatabase());
+  const handler = gateway({paymentStore: () => store, dbConfigured: () => true, readSettings: () => config});
+  const a = {authorization: 'Bearer ' + key, 'idempotency-key': 'reused'};
+  const b = {authorization: 'Bearer shop-' + key, 'idempotency-key': 'reused'};
+  const body = {reference: 'GS-order-11', amount: '999.00'};
+  const create = headers => request(handler, 'create', 'POST', {headers, body});
+  const status = (headers,id) => request(handler, 'status', 'GET', {headers,id});
+  const fail = (headers,id,reference) => request(handler, 'fail', 'POST', {headers,body:{id,reference}});
+  const original = await create(a);
+  assert.equal(original.status, 201);
+  assert.equal((await create(b)).status,401);
+  process.env.GARENA_SHOP_API_KEY = 'shop-' + key;
+  try {
+    const shop = await create(b);
+    assert.equal(shop.status,201);
+    assert.notEqual(shop.json.id,original.json.id);
+    assert.notEqual(shop.json.payableAmount,original.json.payableAmount);
+    assert.equal((await create(b)).json.id,shop.json.id);
+    assert.equal((await status(b,original.json.id)).status,404);
+    assert.equal((await status(a,shop.json.id)).status,404);
+    assert.equal((await fail(b,original.json.id,body.reference)).status,404);
+    assert.equal((await fail(a,shop.json.id,body.reference)).status,404);
+    assert.equal((await fail(b,shop.json.id,'wrong-ref')).status,409);
+    assert.equal((await status(b,shop.json.id)).json.status,'pending');
+    assert.equal((await status(a,original.json.id)).json.status,'pending');
+    await store.confirm(shop.json.id,'123456789101',Date.now());
+    assert.equal((await status(b,shop.json.id)).json.status,'succeeded');
+    assert.equal((await fail(b,shop.json.id,body.reference)).status,409);
+    assert.deepEqual(Object.keys(await store.outbox() ?? {}),[]);
+    await store.confirm(original.json.id,'123456789102',Date.now());
+    assert.equal(Object.keys(await store.outbox()).length,1);
+  } finally {
+    delete process.env.GARENA_SHOP_API_KEY;
+  }
+});

@@ -180,3 +180,9 @@ The server stores one private record per order under `upigateway/checkoutV2/orde
 The repository's `database.rules.json` includes a `status` index for administrative queries. For example, the Admin SDK can use `ref.orderByChild("status").equalTo("pending")` or `equalTo("succeeded")` on the order collection. Integrate that index into your Firebase project's existing rules if you want these queries to be indexed. Database rules deny direct browser access. Customer information is included only in authenticated merchant responses and excluded from the QR, public checkout and webhook body.
 
 Successful orders and detected orders remain in the database. Scheduled cleanup removes unpaid expired and failed orders after their seven-day retention window.
+
+## Garena Shop
+
+Set a separate server-only `GARENA_SHOP_API_KEY` of at least 32 characters on the gateway and the shop. This optional credential uses the same create, status and fail endpoints, with an independent idempotency namespace. The two API keys cannot access each other's orders. The merchant dashboard remains shared. Both stores reserve amounts against the same receiving account.
+
+The shop polls authenticated status, adding `qr=1` when the customer reloads an active checkout. Include the original order reference with the ID when closing an unpaid QR. No events for these orders go to the default merchant webhook.

@@ -275,7 +275,8 @@ function advance(state, order, status, verification, now, settings, emit = true)
   order.status = status;
   order.verification = verification;
   delete order.reviewReason;
-  if (!emit || !settings.webhookUrl) return null;
+  // The existing merchant webhook must never receive a different shop's orders.
+  if (!emit || !settings.webhookUrl || order.source === 'garena-shop') return null;
   const type = 'payment.' + status;
   const id = digest(order.id + ':' + type);
   state.outbox[id] = {
