@@ -146,13 +146,13 @@ test('Gmail requires Google DMARC pass, allowlisted sender, amount and UTR', () 
 const paytmReceiptAt = Date.parse('2026-12-22T22:24:00+05:30');
 const paytmSender = 'receipts@paytm.example';
 
-function paytmReceipt({ subjectAmount = '1.07', bodyAmount = '1.07', id = 'mail-paytm-1', html = false,
+function paytmReceipt({ subjectAmount = '1.07', bodyAmount = '1.07', id = 'mail-paytm-1', html = false, paytmId = 'MOB27ec35f3382253d',
   merchant = 'GARENA STORE', source = 'BHIM UPI 9918XX@mbk', receivedAt = paytmReceiptAt + 28_000 } = {}) {
   const lines = [
     'Paytm For Business #PaytmKaro', 'Payment Received', '₹ ' + bodyAmount, 'Rupee One only',
     'It will settle to your bank by 7 am tomorrow. Visit b.paytm.me for details.',
     'Transaction Count #4', 'From', source, 'In Account of', merchant,
-    'Dec 22, 2026, 10:24 PM', 'Order ID: MOB27ec35f3382253d',
+    'Dec 22, 2026, 10:24 PM', 'Order ID: ' + paytmId,
     'Never Share your Card number, CVV, PIN, OTP, or Passcode.'
   ];
   const body = html ? '<html><body><table>' + lines.map(line =>
@@ -217,6 +217,38 @@ test('Paytm email leaves two reservations in the same reported minute unresolved
   assert.equal((await store.observe(valid, paytmReceiptAt + 30_000)).result, 'ambiguous');
   assert.equal((await store.get('current')).status, 'pending');
   assert.deepEqual(await store.outbox(), {});
+});
+
+test('An exact Paytm Order ID resolves an overlapping minute even when email arrives after expiry', async () => {
+  const db = memoryDatabase();
+  const store = paymentStore({ ...config, gmailAutoConfirm: true }, db);
+  for (const [id, offset] of [['prior', -285_000], ['current', 15_000]]) {
+    await db.transaction('checkoutV2', state => reserve(state, {
+      key: id, id, reference: id, amount: 107, start: 0, now: paytmReceiptAt + offset, fingerprint: id,
+      account: config.account, gatewayNumber: 100
+    }).state);
+  }
+  const prior = await store.get('prior');
+  const current = await store.get('current');
+  assert.equal(prior.gatewayReference, 'GWP00000000000100');
+  assert.equal(current.gatewayReference, 'GWP00000000000101');
+  assert.equal((await store.getByGatewayReference(current.gatewayReference)).id, current.id);
+
+  const parse = options => gmailAlert(paytmReceipt(options), [paytmSender], 'GARENA STORE');
+  const observedAt = paytmReceiptAt + 30_000;
+  const example = 'ddd2b27c2dd848e8b40b174c92b59f\n4c';
+  assert.equal(parse({ paytmId: example }).paytmReceiptId, example.replace('\n', ''));
+  assert.equal((await store.observe(parse({ paytmId: example }), observedAt)).result, 'unmatched');
+  const wrongAmount = parse({ paytmId: current.gatewayReference, subjectAmount: '1.00', bodyAmount: '1', id: 'wrong-amount' });
+  assert.equal((await store.observe(wrongAmount, observedAt)).result, 'unmatched');
+  const lateArrival = paytmReceiptAt + 340_000;
+  assert.equal(view(current, lateArrival).status, 'expired');
+  const valid = parse({ paytmId: current.gatewayReference.toLowerCase(), id: 'correct-reference', receivedAt: lateArrival });
+  assert.equal((await store.observe(valid, lateArrival)).result, 'succeeded');
+  assert.equal((await store.observe({ ...valid, eventId: 'duplicate-ref' }, lateArrival)).result, 'duplicate');
+  assert.equal((await store.get(prior.id)).status, 'pending');
+  assert.equal((await store.get(current.id)).status, 'succeeded');
+  assert.equal(Object.values(await store.outbox()).length, 1);
 });
 
 
@@ -525,6 +557,8 @@ test('authenticated Gmail push confirms an exact referenced credit and the merch
   const verified = await post('verify', expected, key);
   assert.equal(verified.json.verified, true);
   assert.equal(verified.json.verification, 'gmail_notification');
+  assert.equal((await post('verify', { ...expected, id: order.gatewayReference }, key)).json.id, order.id);
+  assert.equal((await post('verify', { ...expected, id: order.gatewayReference }, 'shop-' + key)).status, 404);
   assert.equal((await post('verify', { ...expected, payableAmount: '1.00' }, key)).status, 409);
   assert.equal((await post('verify', expected, 'shop-' + key)).status, 404);
   assert.equal((await store.get(order.id)).confirmedReference, '432143214321');
@@ -553,6 +587,9 @@ test('storefront creates QR, polls, opens checkout and receives signed Android o
   });
   assert.equal(create.status, 201);
   const { id, upiUri, qr, payableAmount, checkoutUrl } = create.json;
+  assert.match(create.json.gatewayReference, /^GWP\d{14}$/);
+  assert.equal(new URL(upiUri).searchParams.get('tr'), create.json.gatewayReference);
+  assert.equal(new URL(upiUri).searchParams.get('tn'), 'Order ' + create.json.gatewayReference);
   assert.match(qr, /^data:image\/png;base64,/);
   assert.equal(new URL(upiUri).searchParams.get('am'), payableAmount);
   assert.equal(new URL(upiUri).searchParams.get('pa'), config.vpa);

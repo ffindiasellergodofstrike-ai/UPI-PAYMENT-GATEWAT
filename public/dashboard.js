@@ -120,7 +120,7 @@ async function refreshGmail() {
     body.replaceChildren(...result.alerts.map(alert => {
       const row = document.createElement('tr');
       const values = [alert.amount ? currency.format(alert.amount) : '—', logTime.format(alert.at),
-        alert.result.replaceAll('_', ' '), alert.reason?.replaceAll('_', ' ') || '—', alert.orderId || '—'];
+        alert.result.replaceAll('_', ' '), alert.reason?.replaceAll('_', ' ') || '—', alert.gatewayReference || alert.orderId || '—'];
       values.forEach((value, index) => {
         const cell = row.insertCell();
         cell.textContent = value;
@@ -138,7 +138,13 @@ $('refresh-gmail').addEventListener('click', refreshGmail);
 function orderRow(order) {
   const row = document.createElement('tr');
   const reference = row.insertCell();
-  reference.textContent = order.reference;
+  reference.textContent = order.gatewayReference ?? order.reference;
+  if (order.gatewayReference) {
+    reference.className = 'order-with-reference';
+    const storefront = document.createElement('small');
+    storefront.textContent = order.reference;
+    reference.append(storefront);
+  }
   reference.title = order.id + (order.utr ? ' · UTR ' + order.utr : '');
   const customer = row.insertCell();
   customer.className = 'customer-cell';
@@ -243,6 +249,8 @@ function showLink(order) {
   $('qr').src = order.qr;
   $('link-amount').textContent = currency.format(order.payableAmount);
   $('link-expiry').textContent = 'QR expires ' + time.format(order.expiresAt) + ' IST';
+  $('link-order-id').textContent = order.gatewayReference ? 'Order ID ' + order.gatewayReference : '';
+  $('link-order-id').hidden = !order.gatewayReference;
   $('checkout-url').value = checkout.href;
   $('open-checkout').href = checkout.href;
   openModal('Payment link ready', 'link-result');

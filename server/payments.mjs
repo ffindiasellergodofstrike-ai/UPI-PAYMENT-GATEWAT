@@ -5,6 +5,8 @@ const ROOT = 'checkoutV2';
 const DAY = 86_400_000;
 const CHECKOUT_WINDOW = 5 * 60_000;
 const UNPAID_RETENTION = 7 * DAY;
+const GATEWAY_REFERENCE_SPACE = 100_000_000_000_000;
+export const gatewayReferencePattern = /^GWP\d{14}$/;
 export const digest = value => createHash('sha256').update(value).digest('hex');
 export const money = paise => (paise / 100).toFixed(2);
 export const problem = (status, message) => Object.assign(new Error(message), { status });
@@ -45,6 +47,7 @@ export function view(order, now = Date.now()) {
   const { id, reference, requestedPaise, payablePaise, createdAt, expiresAt, verification } = order;
   return {
     id, reference, requestedAmount: money(requestedPaise), payableAmount: money(payablePaise),
+    ...(order.gatewayReference && { gatewayReference: order.gatewayReference }),
     currency: 'INR', createdAt, expiresAt, matchUntil: matchUntil(order),
     verification: verification ?? null, succeededAt: order.succeededAt ?? null,
     status: order.status === 'pending' && now >= expiresAt ? 'expired' : order.status
@@ -57,7 +60,7 @@ export function merchantView(order, now = Date.now()) {
 
 function initialize(state) {
   state ??= {};
-  for (const key of ['orders', 'idempotency', 'slots', 'alerts', 'references', 'outbox']) state[key] ??= {};
+  for (const key of ['orders', 'idempotency', 'slots', 'alerts', 'references', 'gatewayOrders', 'outbox']) state[key] ??= {};
   return state;
 }
 
@@ -81,10 +84,20 @@ export function reserve(state, input) {
   }
   if (!payable) throw problem(409, 'All amounts for this rupee value are reserved. Try again later.');
   const expiresAt = input.now + CHECKOUT_WINDOW;
+  let gatewayReference;
+  if (input.gatewayNumber !== undefined) {
+    let number = input.gatewayNumber;
+    do {
+      gatewayReference = 'GWP' + String(number).padStart(14, '0');
+      number = (number + 1) % GATEWAY_REFERENCE_SPACE;
+    } while (state.gatewayOrders[gatewayReference]);
+    state.gatewayOrders[gatewayReference] = input.id;
+  }
   state.orders[input.id] = {
     id: input.id, reference: input.reference, requestedPaise: input.amount, payablePaise: payable,
     createdAt: input.now, expiresAt, matchUntil: expiresAt,
     status: 'pending', account: input.account, source: input.source ?? 'api',
+    ...(gatewayReference && { gatewayReference }),
     ...(input.customer && { customer: input.customer })
   };
   state.slots[payable] = { id: input.id, releaseAt: expiresAt };
@@ -100,7 +113,7 @@ export function paymentStore(settings, db = { get, transaction }) {
       const candidate = {
         ...input, id: randomUUID(), account: settings.account,
         fingerprint: digest(JSON.stringify(identity)),
-        key: digest(input.key), start: randomInt(99)
+        key: digest(input.key), start: randomInt(99), gatewayNumber: randomInt(GATEWAY_REFERENCE_SPACE)
       };
       const result = await db.transaction(ROOT, state => {
         const next = reserve(state, candidate);
@@ -110,6 +123,10 @@ export function paymentStore(settings, db = { get, transaction }) {
       return { order: result.value.orders[orderId], created: result.changed };
     },
     get(id) { return db.get(ROOT + '/orders/' + id); },
+    async getByGatewayReference(reference) {
+      const id = await db.get(ROOT + '/gatewayOrders/' + reference);
+      return id ? this.get(id) : null;
+    },
     snapshot() { return db.get(ROOT); },
     alerts() { return db.get(ROOT + '/alerts'); },
     orders() { return db.get(ROOT + '/orders'); },
@@ -141,6 +158,7 @@ export function paymentStore(settings, db = { get, transaction }) {
           if (state.alerts[key]) return;
           const outcome = event.evidence ? applyAlert(state, event.evidence, settings, now) : { result: 'ignored' };
           const evidence = event.evidence;
+          const gatewayReference = state.orders[outcome.orderId]?.gatewayReference;
           const audit = event.source === 'android' ? {
             source: 'android', ...event.diagnostic,
             ...(evidence && {
@@ -151,7 +169,8 @@ export function paymentStore(settings, db = { get, transaction }) {
             })
           } : {
             source: 'gmail',
-            ...(evidence && { amountPaise: evidence.amountPaise, occurredAt: evidence.occurredAt })
+            ...(evidence && { amountPaise: evidence.amountPaise, occurredAt: evidence.occurredAt }),
+            ...(gatewayReference && { gatewayReference })
           };
           state.alerts[key] = { ...audit, ...outcome, at: now };
           changed = true;
@@ -222,7 +241,7 @@ export function paymentStore(settings, db = { get, transaction }) {
           Math.max(matchUntil(order), order.failedAt ?? 0) < now - UNPAID_RETENTION &&
           !protectedOrders.has(order.id));
         remove(state.idempotency, request => !state.orders[request.id]);
-        // Transaction references are retained to prevent reuse after order retention.
+        // Keep payment and gateway reference records to prevent reuse after order retention.
         return changed ? state : undefined;
       });
     },
@@ -242,7 +261,8 @@ function applyAlert(state, alert, settings, now) {
   }
   const candidates = Object.values(state.orders).filter(order =>
     order.account === settings.account && order.payablePaise === alert.amountPaise &&
-    start < reservationEnd(order) && end >= order.createdAt && (!alert.orderId || order.id === alert.orderId)
+    start < reservationEnd(order) && end >= order.createdAt && (!alert.orderId || order.id === alert.orderId) &&
+    (!alert.gatewayReference || order.gatewayReference === alert.gatewayReference)
   );
   if (candidates.length !== 1) return candidates.length
     ? { result: 'ambiguous', reason: 'multiple_reservations' }
@@ -263,7 +283,7 @@ function applyAlert(state, alert, settings, now) {
     order.reviewReason = 'reservation_boundary';
     return { result: 'ambiguous', reason: 'reservation_boundary', orderId: order.id };
   }
-  if (alert.source === 'gmail' && !alert.orderId && alert.postTimeOnly && usedBefore(state, order)) {
+  if (alert.source === 'gmail' && !alert.orderId && !alert.gatewayReference && alert.postTimeOnly && usedBefore(state, order)) {
     return { result: 'ambiguous', reason: 'reused_amount', orderId: order.id };
   }
   if (alert.reference) {
@@ -274,7 +294,7 @@ function applyAlert(state, alert, settings, now) {
   if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
   order.alertTimeSource = alert.postTimeOnly ? 'notification_time' : 'payment_time';
   const androidConfirmed = alert.source === 'android' && settings.autoConfirm;
-  const gmailConfirmed = alert.source === 'gmail' && settings.gmailAutoConfirm && alert.orderId && alert.reference;
+  const gmailConfirmed = alert.source === 'gmail' && settings.gmailAutoConfirm && (alert.orderId || alert.gatewayReference) && alert.reference;
   if (androidConfirmed || gmailConfirmed) {
     if (gmailConfirmed) order.confirmedReference = alert.reference;
     const eventId = advance(state, order, 'succeeded', alert.source + '_notification', now, settings);
@@ -291,11 +311,19 @@ function applyPaytmReceipt(state, alert, settings, now, start, end) {
   const previous = state.references[receiptKey];
   if (previous) return { result: 'duplicate', orderId: previous.id };
 
-  // Count expired, closed and paid reservations too. The receipt minute must
-  // never be assigned to a second checkout when a payable amount was reused.
-  const candidates = Object.values(state.orders).filter(order =>
-    order.account === settings.account && order.payablePaise === alert.amountPaise &&
-    start < reservationEnd(order) && end >= order.createdAt);
+  let candidates;
+  const matches = order => order && order.account === settings.account && order.payablePaise === alert.amountPaise &&
+    start < reservationEnd(order) && end >= order.createdAt;
+  if (alert.paytmReceiptId.startsWith('mob')) {
+    // Older links lack a gateway reference. Count all overlapping reservations before falling back to amount.
+    candidates = Object.values(state.orders).filter(matches);
+    if (candidates.length === 1 && candidates[0].gatewayReference) {
+      return { result: 'unmatched', reason: 'gateway_reference_required' };
+    }
+  } else {
+    const order = state.orders[state.gatewayOrders[alert.paytmReceiptId.toUpperCase()]];
+    candidates = matches(order) ? [order] : [];
+  }
   if (candidates.length !== 1) return candidates.length
     ? { result: 'ambiguous', reason: 'multiple_reservations' }
     : { result: 'unmatched', reason: 'no_matching_reservation' };

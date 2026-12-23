@@ -101,6 +101,8 @@ dialog .error { margin: 10px 0 0; }
 .customer-cell { max-width: 255px; white-space: normal; overflow-wrap: anywhere; }
 .customer-cell strong,.customer-cell small { display: block; }
 .customer-cell small { margin-top: 3px; line-height: 1.45; color: var(--muted); }
+.order-with-reference { font-family: ui-monospace, monospace; }
+.order-with-reference small { display: block; margin-top: 3px; color: var(--muted); font-family: system-ui, sans-serif; font-weight: 500; }
 #android-page .setup { margin-top: 20px; }
 .icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 .brand-mark .icon { width: 23px; height: 23px; stroke-width: 2.4; }

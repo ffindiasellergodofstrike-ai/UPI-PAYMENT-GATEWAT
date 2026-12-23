@@ -97,11 +97,11 @@ Returns the payment fields from create, plus `customer`, excluding `qr`, `upiUri
 | `succeeded` | Notification matching or a merchant check confirmed the order |
 | `failed` | Merchant closed an unpaid order |
 
-A successful order's `verification` indicates the evidence source, such as `gmail_notification`, `android_notification` or `dashboard_verified`. An authenticated Paytm receipt can verify the exact paise amount against one reservation and uses its `MOB…` receipt ID for deduplication. Provider settlement records remain available through the provider.
+A successful order's `verification` indicates the evidence source, such as `gmail_notification`, `android_notification` or `dashboard_verified`. New orders also return `gatewayReference`, the displayed `GWP` ID embedded in the QR as `tr` and returned by Paytm as **Order ID**. The gateway checks that reference, the exact paise amount and the payment window before confirming. Provider settlement records remain available through the provider.
 
 ## Verify a payment before fulfilment
 
-`POST /api/gateway?action=verify` uses the same merchant bearer credential as create and status. Send values stored by the storefront when it created the gateway order. `payableAmount` is the exact amount returned by create, including the assigned paise.
+`POST /api/gateway?action=verify` uses the same merchant bearer credential as create and status. Send values stored by the storefront when it created the gateway order. The `id` request field accepts the UUID or the displayed `gatewayReference`. The `reference` request field remains the original storefront reference. `payableAmount` is the exact amount returned by create, including the assigned paise.
 
 ```bash
 curl 'https://upigateway-eta.vercel.app/api/gateway?action=verify' \

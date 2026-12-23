@@ -37,6 +37,8 @@ async function check() {
     current = order;
     $('amount').textContent = money(order.payableAmount);
     $('merchant').textContent = order.merchantName ?? '—';
+    $('gateway-reference').textContent = order.gatewayReference ?? '';
+    $('gateway-reference-row').hidden = !order.gatewayReference;
     $('reference').textContent = order.reference;
     $('requested').textContent = money(order.requestedAmount);
     $('requested-row').hidden = order.requestedAmount === order.payableAmount;
@@ -50,7 +52,7 @@ async function check() {
       $('payment-heading').textContent = 'Payment successful';
       showStatus('Your payment is verified.');
       $('status').className = 'success';
-      $('payment-advice').textContent = 'Keep the order reference for your records.';
+      $('payment-advice').textContent = order.gatewayReference ? 'Keep the order ID for your records.' : 'Keep the order reference for your records.';
       document.title = 'Payment successful · UPI Gateway';
       $('check').hidden = true;
       done = true;

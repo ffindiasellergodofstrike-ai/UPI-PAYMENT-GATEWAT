@@ -5,7 +5,7 @@ import { closeSession, openSession, observerLog, orderList, requireSameOrigin, r
 import { customerDetails } from '../server/customer.mjs';
 import { dbConfigured } from '../server/database.mjs';
 import { pollGmail, requireGmailPush, watchGmail } from '../server/gmail.mjs';
-import { amountPaise, digest, merchantView, paymentStore, problem, view } from '../server/payments.mjs';
+import { amountPaise, digest, gatewayReferencePattern, merchantView, paymentStore, problem, view } from '../server/payments.mjs';
 import { retryEvents, sendEvent } from '../server/webhooks.mjs';
 
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -33,10 +33,11 @@ function merchantSource(req) {
   return 'api';
 }
 
-async function merchantOrder(req, store, id) {
+async function merchantOrder(req, store, id, allowGatewayReference = false) {
   const source = merchantSource(req);
-  const order = await getOrder(store, id);
-  if ((order.source === 'garena-shop') !== (source === 'garena-shop')) throw problem(404, 'Order not found');
+  const order = allowGatewayReference && typeof id === 'string' && gatewayReferencePattern.test(id)
+    ? await store.getByGatewayReference(id) : await getOrder(store, id);
+  if (!order || (order.source === 'garena-shop') !== (source === 'garena-shop')) throw problem(404, 'Order not found');
   return order;
 }
 
@@ -55,7 +56,8 @@ async function paymentInstructions(order, settings) {
   const result = { ...view(order), checkoutUrl: settings.origin + '/checkout.html#' + order.id + '.' + checkoutToken(order.id) };
   if (result.status !== 'pending' || order.account !== settings.account) return result;
   const args = new URLSearchParams({
-    pa: settings.vpa, pn: settings.name, am: result.payableAmount, cu: 'INR', tn: 'Order ' + order.id
+    pa: settings.vpa, pn: settings.name, am: result.payableAmount, cu: 'INR',
+    tn: 'Order ' + (order.gatewayReference ?? order.id), ...(order.gatewayReference && { tr: order.gatewayReference })
   });
   const upiUri = 'upi://pay?' + args.toString().replaceAll('+', '%20');
   return { ...result, upiUri, qr: await QRCode.toDataURL(upiUri, { width: 320, margin: 2 }) };
@@ -162,7 +164,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       }
       if (action === 'verify') {
         const data = payload(req);
-        const order = await merchantOrder(req, store, data.id);
+        const order = await merchantOrder(req, store, data.id, true);
         if (typeof data.reference !== 'string' || !referencePattern.test(data.reference) || data.currency !== 'INR') {
           throw problem(400, 'Provide the original order reference, payable amount, and INR currency');
         }

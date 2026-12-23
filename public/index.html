@@ -70,7 +70,7 @@
               <button type="submit" class="secondary">Search</button>
             </form>
             <div class="table-scroll">
-              <table><thead><tr><th>Reference</th><th>Customer</th><th>Payable</th><th>Status</th><th>Source</th><th>Created (IST)</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody id="order-rows"></tbody></table>
+              <table><thead><tr><th>Order</th><th>Customer</th><th>Payable</th><th>Status</th><th>Source</th><th>Created (IST)</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody id="order-rows"></tbody></table>
             </div>
             <p id="empty" class="empty" hidden>No orders match this view.</p>
             <footer class="pager"><span id="page-summary">Page 1 of 1</span><div><button id="prev" type="button" class="secondary" disabled>Previous</button><button id="next" type="button" class="secondary" disabled>Next</button></div></footer>
@@ -88,7 +88,7 @@
             </article>
             <article class="panel documentation">
               <h2>Check status and webhooks</h2>
-              <p>Use <code>POST /api/gateway?action=verify</code> with the same bearer key and the order ID, reference, exact payable amount, and currency. Fulfil when <code>verified</code> is true.</p>
+              <p>Use <code>POST /api/gateway?action=verify</code> with the same bearer key, the order UUID or displayed GWP ID, storefront reference, exact payable amount, and currency. Fulfil when <code>verified</code> is true.</p>
               <p>For status polling, use <code>GET /api/gateway?action=status&amp;id=&lt;id&gt;</code>.</p>
               <p>For push updates, configure <code>MERCHANT_WEBHOOK_URL</code> and verify signed <code>payment.detected</code> and <code>payment.succeeded</code> events on your server.</p>
               <a class="secondary" href="https://github.com/ffindiasellergodofstrike-ai/UPI-PAYMENT-GATEWAT/blob/main/docs/API.md">Integration guide ↗</a>
@@ -199,7 +199,7 @@
       <button type="submit" class="primary">Create payment link</button>
     </form>
     <section id="link-result" hidden>
-      <div class="qr-layout"><img id="qr" width="144" height="144" alt="Payment QR code"><div><p>Payable amount</p><strong id="link-amount"></strong><p id="link-expiry" class="hint"></p></div></div>
+      <div class="qr-layout"><img id="qr" width="144" height="144" alt="Payment QR code"><div><p>Payable amount</p><strong id="link-amount"></strong><p id="link-order-id" class="hint" hidden></p><p id="link-expiry" class="hint"></p></div></div>
       <label>Checkout URL<input id="checkout-url" type="url" readonly></label>
       <div class="dialog-actions"><button type="button" id="copy-link" class="secondary">Copy link</button><a id="open-checkout" class="primary" target="_blank" rel="noopener">Open checkout ↗</a></div>
     </section>

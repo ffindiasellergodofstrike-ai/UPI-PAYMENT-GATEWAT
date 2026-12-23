@@ -8,7 +8,8 @@ const amountPattern = '(?:₹\\s*|INR\\s*|Rs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,
 const referencePattern = /\b(?:UTR|RRN|UPI\s*(?:ref(?:erence)?|transaction\s*id))\s*(?:no\.?\s*)?[:#-]?\s*(\d{12})\b/i;
 const receiptDate = '([a-z]{3})\\s+(\\d{1,2}),\\s+(\\d{4}),\\s+(\\d{1,2}):(\\d{2})\\s*(AM|PM)';
 const receiptSubject = new RegExp('^Rs\\.\\s*([\\d,]+\\.\\d{2})\\s+paid at\\s+' + receiptDate + '$', 'i');
-const receiptRecipient = new RegExp('^In Account of[ \\t]*\\n([^\\n]+)\\n+' + receiptDate + '\\s*\\n+Order ID:[ \\t]*(MOB[a-z0-9]{10,40})[ \\t]*$', 'im');
+const receiptId = 'MOB[a-z0-9]{10,40}|GWP(?:\\s*\\d){14}|[a-f0-9](?:\\s*[a-f0-9]){31}';
+const receiptRecipient = new RegExp('^In Account of[ \\t]*\\n([^\\n]+)\\n+' + receiptDate + '\\s*\\n+Order ID:[ \\t]*(' + receiptId + ')[ \\t]*$', 'im');
 function parseAmount(text, hindiCredit = false) {
   if (!text || ignored.test(text) || (!hindiCredit && !/\b(?:received|credited)\b/i.test(text))) return null;
   try {
@@ -25,9 +26,12 @@ function reference(text) {
 }
 
 function checkoutReference(text) {
-  const matches = new Set([...text.matchAll(/\bOrder\s+([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b/gi)]
+  const matches = new Set([...text.matchAll(/\bOrder\s+(GWP\d{14}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b/gi)]
     .map(match => match[1].toLowerCase()));
-  return matches.size === 1 ? [...matches][0] : null;
+  const reference = matches.size === 1 ? [...matches][0] : null;
+  return reference?.startsWith('gwp')
+    ? { orderId: null, gatewayReference: reference.toUpperCase() }
+    : { orderId: reference };
 }
 
 // Paytm for Business uses IST, even on a gateway running in UTC. Preserve the
@@ -74,7 +78,7 @@ export function androidAlert(input, device, diagnostic = {}) {
   const refined = time && !hindi && time.precision === 60_000 && input.postedAt >= time.at && input.postedAt < time.at + time.precision;
   return {
     source: 'android', eventId: device + ':' + input.id, amountPaise: amount, reference: reference(text),
-    orderId: checkoutReference(text), postedAt: input.postedAt,
+    ...checkoutReference(text), postedAt: input.postedAt,
     ...(time && { paymentAt: time.at, paymentPrecisionMs: time.precision }),
     occurredAt: refined || !time ? input.postedAt : time.at,
     precisionMs: refined || !time ? 1 : time.precision, postTimeOnly: !time
@@ -132,7 +136,7 @@ function paytmEmailReceipt(message, subject, plain, receivedAt, merchant) {
     if (amount !== amountPaise(credits[0][1].replaceAll(',', ''))) return null;
     return {
       source: 'gmail', eventId: message.id, amountPaise: amount, occurredAt,
-      precisionMs: Math.min(60_000, receivedAt - occurredAt + 1), paytmReceiptId: receipt[6].toLowerCase()
+      precisionMs: Math.min(60_000, receivedAt - occurredAt + 1), paytmReceiptId: receipt[6].replace(/\s+/g, '').toLowerCase()
     };
   } catch {
     return null;
@@ -164,7 +168,7 @@ export function gmailAlert(message, allowedSenders, paytmMerchant) {
   if (!amount || !utr || occurredAt > receivedAt + 60_000) return null;
   return {
     source: 'gmail', eventId: message.id, amountPaise: amount, reference: utr,
-    orderId: checkoutReference(text), occurredAt, precisionMs: explicitTime?.precision ?? 1,
+    ...checkoutReference(text), occurredAt, precisionMs: explicitTime?.precision ?? 1,
     postTimeOnly: !explicitTime
   };
 }

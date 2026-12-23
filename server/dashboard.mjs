@@ -62,7 +62,8 @@ export function matchingOrders(orders, query, now) {
   const filtered = all.filter(order => {
     counts[order.status]++;
     return (status === 'all' || order.status === status) &&
-      [order.id, order.reference, order.utr, order.customer?.name, order.customer?.mobile, order.customer?.email].some(value => value?.toLowerCase().includes(needle));
+      [order.id, order.gatewayReference, order.reference, order.utr, order.customer?.name, order.customer?.mobile,
+        order.customer?.email].some(value => value?.toLowerCase().includes(needle));
   });
   counts.all = all.length;
   return { filtered, counts, collectedPaise, page };
@@ -89,6 +90,7 @@ export function observerLog(alerts, now, source = 'android') {
       amount: row.amountPaise ? money(row.amountPaise) : null,
       paymentAt: row.paymentAt ?? (source === 'gmail' ? row.occurredAt ?? null : null),
       precisionMs: row.paymentPrecisionMs ?? null, postedAt: row.postedAt ?? null, at: row.at,
-      result: row.result, reason: row.reason ?? null, orderId: row.orderId ?? null
+      result: row.result, reason: row.reason ?? null, orderId: row.orderId ?? null,
+      ...(row.gatewayReference && { gatewayReference: row.gatewayReference })
     }));
 }

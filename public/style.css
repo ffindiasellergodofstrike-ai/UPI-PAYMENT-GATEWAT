@@ -20,6 +20,7 @@ dl { display: grid; gap: 13px; margin: 0; }
 dl div { display: flex; justify-content: space-between; align-items: start; gap: 16px; padding-top: 12px; border-top: 1px solid #ffffff30; }
 dt { flex: 0 0 auto; color: #bed3e5; font-size: .82rem; }
 dd { margin: 0; text-align: right; font-weight: 620; font-size: .88rem; overflow-wrap: anywhere; }
+.order-id { font-family: ui-monospace, monospace; letter-spacing: .025em; }
 .payment-panel { display: flex; flex-direction: column; align-items: stretch; gap: 14px; padding: 34px; text-align: center; }
 h2 { margin: 0 0 6px; font-size: 1.45rem; letter-spacing: -.025em; }
 #status, .advice { margin: 0; color: var(--muted); font-size: .88rem; }
