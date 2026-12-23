@@ -61,12 +61,16 @@ export function merchantView(order, now = Date.now()) {
 
 function initialize(state) {
   state ??= {};
-  for (const key of ['orders', 'idempotency', 'slots', 'alerts', 'references', 'gatewayOrders', 'outbox']) state[key] ??= {};
+  for (const key of ['orders', 'idempotency', 'slots', 'alerts', 'references', 'gatewayOrders', 'outbox', 'sites']) state[key] ??= {};
   return state;
 }
 
 export function reserve(state, input) {
   state = initialize(state);
+  const site = input.siteId && state.sites[input.siteId];
+  if (input.siteId && (!site?.active || (input.siteKeyHash && site.keyHash !== input.siteKeyHash))) {
+    throw problem(401, 'Website is unavailable or its key changed');
+  }
   const previous = state.idempotency[input.key];
   if (previous) {
     if (previous.fingerprint !== input.fingerprint) throw problem(409, 'Idempotency key already used with different input');
@@ -99,6 +103,8 @@ export function reserve(state, input) {
     createdAt: input.now, expiresAt, matchUntil: expiresAt,
     status: 'pending', account: input.account, source: input.source ?? 'api',
     ...(gatewayReference && { gatewayReference }),
+    ...(site && { siteId: site.id, siteName: site.name }),
+    ...(input.returnUrl && { returnUrl: input.returnUrl }),
     ...(input.customer && { customer: input.customer })
   };
   state.slots[payable] = { id: input.id, releaseAt: expiresAt };
@@ -111,6 +117,7 @@ export function paymentStore(settings, db = { get, transaction }) {
     async create(input) {
       const identity = [input.amount, input.reference];
       if (input.customer) identity.push(input.customer);
+      if (input.returnUrl) identity.push(input.returnUrl);
       const candidate = {
         ...input, id: randomUUID(), account: settings.account,
         fingerprint: digest(JSON.stringify(identity)),
@@ -124,6 +131,22 @@ export function paymentStore(settings, db = { get, transaction }) {
       return { order: result.value.orders[orderId], created: result.changed };
     },
     get(id) { return db.get(ROOT + '/orders/' + id); },
+    site(id) { return db.get(ROOT + '/sites/' + id); },
+    sites() { return db.get(ROOT + '/sites'); },
+    async createSite(site) {
+      await db.transaction(ROOT + '/sites/' + site.id, existing => {
+        if (existing) throw problem(409, 'Website ID is already in use');
+        return site;
+      });
+      return site;
+    },
+    async updateSite({ id, operation, keyHash }) {
+      const result = await db.transaction(ROOT + '/sites/' + id, site => {
+        if (!site) throw problem(404, 'Website not found');
+        return operation === 'rotate' ? { ...site, keyHash } : { ...site, active: operation === 'enable' };
+      });
+      return result.value;
+    },
     async getByGatewayReference(reference) {
       const id = await db.get(ROOT + '/gatewayOrders/' + reference);
       return id ? this.get(id) : null;
@@ -353,8 +376,8 @@ function complete(state, order, verification, now, settings) {
   order.status = 'succeeded';
   order.verification = verification;
   delete order.reviewReason;
-  // The existing merchant webhook must never receive a different shop's orders.
-  if (!settings.webhookUrl || order.source === 'garena-shop') return null;
+  // Website integrations poll their own orders. Keep the legacy webhook scoped to legacy callers.
+  if (!settings.webhookUrl || order.source === 'garena-shop' || order.siteId) return null;
   const type = 'payment.succeeded';
   const id = digest(order.id + ':' + type);
   state.outbox[id] = {

@@ -526,6 +526,67 @@ function request(handler, action, method, { body, headers = {}, id } = {}) {
   });
 }
 
+test('registered websites isolate credentials and verify Paytm Order IDs on shared UPI checkout', async t => {
+  const at = paytmReceiptAt + 10_000;
+  t.mock.timers.enable({ apis: ['Date'], now: at });
+  const settings = { ...config, gmailAutoConfirm: true };
+  const store = paymentStore(settings, memoryDatabase());
+  const handler = gateway({ paymentStore: () => store, dbConfigured: () => true, readSettings: () => settings });
+  const browser = { origin: config.origin, host: new URL(config.origin).host };
+  const login = await request(handler, 'dashboard-login', 'POST', { headers: browser, body: { key: 'admin-' + key } });
+  const session = { ...browser, cookie: login.headers['set-cookie'].split(';')[0] };
+  const post = (action, body, headers = session) => request(handler, action, 'POST', { body, headers });
+  const registered = async (name, origin) => {
+    const response = await post('dashboard-site-create', { name, origin });
+    assert.equal(response.status, 201);
+    return response.json;
+  };
+  const [one, two] = await Promise.all([registered('North Store', 'https://north.example'), registered('South Store', 'https://south.example')]);
+  const headers = apiKey => ({ authorization: 'Bearer ' + apiKey, 'idempotency-key': 'same-attempt' });
+  const make = (site, returnUrl) => post('create', { amount: '1.00', reference: 'same-reference', returnUrl }, headers(site.apiKey));
+  assert.equal((await make(one, 'https://south.example/receipt')).status, 400);
+  const [a, b] = await Promise.all([make(one, 'https://north.example/receipt'), make(two, 'https://south.example/receipt')]);
+  assert.equal(a.status, 201);
+  assert.equal(b.status, 201);
+  assert.notEqual(a.json.id, b.json.id);
+  assert.notEqual(a.json.payableAmount, b.json.payableAmount);
+  assert.equal((await make(one, 'https://north.example/new-url')).status, 409);
+  assert.equal((await make(one, 'https://north.example/receipt')).json.id, a.json.id);
+  const verify = (order, apiKey) => post('verify', { id: order.gatewayReference, reference: order.reference,
+    payableAmount: order.payableAmount, currency: 'INR' }, headers(apiKey));
+  assert.equal((await verify(a.json, two.apiKey)).status, 404);
+  assert.equal((await verify(a.json, key)).status, 404);
+  assert.equal((await request(handler, 'status', 'GET', { id: b.json.id, headers: headers(one.apiKey) })).status, 404);
+  assert.equal((await post('fail', { id: a.json.id, reference: a.json.reference }, headers(two.apiKey))).status, 404);
+  const [id, token] = new URL(a.json.checkoutUrl).hash.slice(1).split('.');
+  const checkout = (await post('checkout', { id, token }, {})).json;
+  assert.equal(checkout.siteName, 'North Store');
+  assert.equal(checkout.returnUrl, 'https://north.example/receipt');
+  assert.equal(new URL(checkout.upiUri).searchParams.get('tr'), a.json.gatewayReference);
+  assert.equal('customer' in checkout, false);
+
+  for (const [order, site, suffix] of [[a.json, one, 'north'], [b.json, two, 'south']]) {
+    const mail = paytmReceipt({ id: suffix, subjectAmount: order.payableAmount, bodyAmount: order.payableAmount,
+      paytmId: order.gatewayReference, receivedAt: at + 1000 });
+    const alert = gmailAlert(mail, [paytmSender], 'GARENA STORE');
+    assert.equal((await store.observe(alert, at + 2000)).result, 'succeeded');
+    const verified = await verify(order, site.apiKey);
+    assert.equal(verified.json.verified, true);
+    assert.equal(verified.json.verification, 'gmail_notification');
+  }
+  assert.deepEqual(await store.outbox(), {});
+  const dash = await request(handler, 'dashboard-orders', 'GET', { headers: session });
+  assert.equal(dash.json.sites.length, 2);
+  assert.equal(dash.json.sites.some(site => 'apiKey' in site || 'keyHash' in site), false);
+  assert.equal((await store.site(one.site.id)).keyHash.includes(one.apiKey), false);
+  const rotated = await post('dashboard-site-update', { id: one.site.id, operation: 'rotate' });
+  assert.equal((await verify(a.json, one.apiKey)).status, 401);
+  assert.equal((await verify(a.json, rotated.json.apiKey)).json.verified, true);
+  await post('dashboard-site-update', { id: one.site.id, operation: 'disable' });
+  assert.equal((await verify(a.json, rotated.json.apiKey)).status, 401);
+  assert.equal((await verify(b.json, two.apiKey)).json.verified, true);
+});
+
 test('Vercel switches independently stop Android processing and Gmail push or scheduled scans', async t => {
   const names = ['ANDROID_AUTO_CONFIRM', 'GMAIL_AUTO_CONFIRM', 'GMAIL_PUBSUB_TOPIC'];
   const original = Object.fromEntries(names.map(name => [name, process.env[name]]));

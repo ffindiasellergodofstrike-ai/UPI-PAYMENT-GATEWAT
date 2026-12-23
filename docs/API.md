@@ -4,11 +4,12 @@ Gateway origin `https://upigateway-eta.vercel.app`. Routes and examples describe
 
 ## Storefront integration
 
-1. Website A validates the cart and calculates the order amount on its server. It sends the amount, order reference and customer details to the gateway.
-2. Store the gateway order ID against Website A's order. Redirect the customer to `checkoutUrl` or render the supplied `qr` alongside the exact `payableAmount`.
-3. Receive signed webhooks or poll status from your server. Update the corresponding Website A order idempotently after `succeeded`. Check the order ID, reference, INR currency and exact payable amount against the values saved at creation.
+1. In the gateway dashboard open **Websites** and add a name and HTTPS origin for each storefront. Copy each website key into that storefront's backend configuration. Rotate a key or disable a website from the same screen.
+2. On the storefront server, validate the cart and create an order with the website key. Store the gateway ID, `gatewayReference`, storefront reference and exact `payableAmount`. Each website has its own credential and idempotency scope. All sites pay the configured gateway UPI account.
+3. For gateway-hosted checkout, redirect to `checkoutUrl`. You can pass `returnUrl` on your registered origin. After payment the link back includes `gateway_order_id`. Use that value as a lookup reference and verify the result on the storefront backend.
+4. For merchant-hosted checkout, render the supplied `qr`, `upiUri`, exact `payableAmount` and expiry on your own page. Poll the gateway from the storefront server and return only the relevant state to the customer. Never put the website key in browser code. Verify the order ID, storefront reference, exact amount and currency before fulfilling once.
 
-Store `GATEWAY_API_KEY` in the storefront server environment. Send it as `Authorization: Bearer <key>`. Customer-facing code needs only the checkout URL. All JSON endpoints use `Content-Type: application/json` for bodies. The gateway rejects payloads above its 16,384-character JSON limit.
+Send the website key as `Authorization: Bearer <key>`. The legacy `GATEWAY_API_KEY` remains available to existing integrations and has no access to registered websites' orders. Registered websites poll status or use `verify`. The legacy signed webhook continues serving only its existing integration. All JSON endpoints use `Content-Type: application/json` for bodies. The gateway rejects payloads above its 16,384-character JSON limit.
 
 ## Create a payment
 
@@ -38,13 +39,14 @@ curl -X POST 'https://upigateway-eta.vercel.app/api/gateway?action=create' \
 | `reference` | Website A order reference of 1–100 ASCII letters, digits, underscores, hyphens, dots or colons. Use an internal order reference. |
 | `amount` | INR decimal string from `"1.00"` to `"99999.99"`, with up to two decimal places |
 | `currency` | `INR`; defaults to INR |
+| `returnUrl` | Optional HTTPS return destination on the registered website's exact origin. Used by gateway-hosted checkout. |
 | `customer.name` | Unicode name, up to 100 characters |
 | `customer.mobile` | E.164 international number, or 10-digit Indian mobile beginning with 6–9. Indian numbers are stored with `+91`. |
 | `customer.email` | Email address, up to 254 characters |
 
 New storefront integrations should send all three customer fields. Existing calls may omit `customer`. When supplied, the object must include valid values for all three fields.
 
-A successful create returns HTTP 201. A retry using the same idempotency key and the same normalized input returns HTTP 200 and the original order. Changing the amount, reference or customer details for a previously used key returns HTTP 409. Create a new attempt with a new key if the old link expired.
+A successful create returns HTTP 201. A retry using the same idempotency key and the same normalized input returns HTTP 200 and the original order. Changing the amount, reference, customer details or return destination for a previously used key returns HTTP 409. Create a new attempt with a new key if the old link expired.
 
 Example response
 

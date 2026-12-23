@@ -45,13 +45,17 @@ export function matchingOrders(orders, query, now) {
   const status = query.status ?? 'all';
   const page = Number(query.page ?? 1);
   const search = query.search ?? '';
+  const website = query.website ?? 'all';
   if (!validStatuses.includes(status) || !Number.isSafeInteger(page) || page < 1 ||
-      typeof search !== 'string' || search.length > 100) throw problem(400, 'Invalid order filter');
-  const records = Object.values(orders ?? {});
+      typeof search !== 'string' || search.length > 100 || typeof website !== 'string' ||
+      !/^(all|legacy|[a-f0-9]{32})$/.test(website)) throw problem(400, 'Invalid order filter');
+  const records = Object.values(orders ?? {}).filter(order =>
+    website === 'all' || (website === 'legacy' ? !order.siteId : order.siteId === website));
   const collectedPaise = records.reduce((total, order) =>
     total + (order.status === 'succeeded' ? order.payablePaise : 0), 0);
   const all = records.map(order => ({
     ...merchantView(order, now), source: order.source ?? 'api',
+    ...(order.siteId && { siteId: order.siteId, siteName: order.siteName }),
     utr: order.confirmedReference ?? order.observedReference ?? null,
     reviewReason: order.reviewReason ?? null,
     canClose: order.status === 'pending',
@@ -63,7 +67,7 @@ export function matchingOrders(orders, query, now) {
   const filtered = all.filter(order => {
     counts[order.status]++;
     return (status === 'all' || order.status === status) &&
-      [order.id, order.gatewayReference, order.reference, order.utr, order.customer?.name, order.customer?.mobile,
+      [order.id, order.gatewayReference, order.reference, order.siteName, order.utr, order.customer?.name, order.customer?.mobile,
         order.customer?.email].some(value => value?.toLowerCase().includes(needle));
   });
   counts.all = all.length;

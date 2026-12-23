@@ -21,6 +21,18 @@ function showStatus(message) {
   if ($('status').textContent !== message) $('status').textContent = message;
 }
 
+function showReturn(order) {
+  const link = $('return-to-store');
+  link.hidden = true;
+  link.removeAttribute('href');
+  if (!order.returnUrl || !['succeeded', 'expired', 'failed'].includes(order.status)) return;
+  const url = new URL(order.returnUrl);
+  if (url.protocol !== 'https:') return;
+  url.searchParams.set('gateway_order_id', order.gatewayReference ?? order.id);
+  link.href = url.href;
+  link.hidden = false;
+}
+
 async function check() {
   if (busy || done) return;
   busy = true;
@@ -35,6 +47,9 @@ async function check() {
     const order = await response.json();
     if (!response.ok) throw Error(order.error || 'Request failed');
     current = order;
+    $('checkout-brand').textContent = order.siteName ?? '';
+    $('checkout-brand').hidden = !order.siteName;
+    showReturn(order);
     $('amount').textContent = money(order.payableAmount);
     $('merchant').textContent = order.merchantName ?? '—';
     $('gateway-reference').textContent = order.gatewayReference ?? '';

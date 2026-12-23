@@ -14,7 +14,9 @@ Set `PAYTM_UPI_ID` to the verified receiving VPA for your Paytm for Business acc
 
 Open the gateway URL and sign in with `GATEWAY_ADMIN_KEY` from your Vercel Production environment. Create a payment link and share its checkout URL or QR from the Payments tab. Both dashboard and API orders appear here. Use **Verify** after finding the transaction in Paytm for Business or the bank record. Enter the exact amount and UTR. The dashboard never exposes the API or Android secrets. The **Developers** tab shows how to integrate order creation, status polling and webhooks.
 
-Use **Payments → Export data** to download an Excel workbook or UTF-8 CSV. Choose **Orders** for one row per order, including any customer details, or **Customers** for the latest matching name and email per mobile number, order count and last order time. The customer report skips orders without a mobile number. Excel keeps phone numbers and UTRs as text.
+Use **Websites** to register each storefront's HTTPS origin and issue it a separate API key. The **Payments** page filters orders by website and shows customer, payment and verification details. A registered website can use the gateway-hosted branded checkout or show the returned UPI QR on its own page. All websites share the configured receiving account. [Integration steps](docs/API.md#storefront-integration)
+
+Use **Payments → Export data** to download Excel, CSV or a plain-text report. Choose **Orders** for payment IDs, amounts, website and verification details or **Customers** for matching contact details, order counts and last order time. The customer report skips orders without a mobile number. Excel keeps phone numbers and UTRs as text.
 
 Choose the last 7 days, 10 days, 1 month, 3 months, custom dates or all available dates. The dates include both endpoints and use order creation time in IST. Exports cover every matching page and start with the current search and status filters. Only retained records are available. Keep these files private as they may contain personal data.
 

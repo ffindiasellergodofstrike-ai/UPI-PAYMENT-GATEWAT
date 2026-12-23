@@ -66,6 +66,17 @@ test('CSV escapes quotes and formula prefixes, keeps paise and excludes private 
   assert.doesNotMatch(file.data.toString(), /private-account|hidden-hash/);
 });
 
+test('a filtered plain-text report includes gateway order ID and website information', async () => {
+  const siteId = 'a'.repeat(32);
+  const records = [{ ...order('north', now), siteId, siteName: 'North Store', gatewayReference: 'GWP00000000000001' },
+    { ...order('south', now), siteId: 'b'.repeat(32), siteName: 'South Store' }];
+  const file = await report(records, { format: 'txt', website: siteId });
+  assert.equal(file.count, 1);
+  assert.equal(file.name, 'orders_all.txt');
+  assert.match(file.data.toString(), /Gateway Order ID: GWP00000000000001\nWebsite: North Store/);
+  assert.doesNotMatch(file.data.toString(), /South Store|private-account|hidden-hash/);
+});
+
 test('invalid, partial and reversed dates and invalid selectors fail with a client error', async () => {
   for (const options of [
     { report: 'raw' }, { format: 'html' }, { to: '2026-01-01' },

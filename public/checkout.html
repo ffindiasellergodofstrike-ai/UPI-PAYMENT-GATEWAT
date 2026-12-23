@@ -3,21 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0b2625">
+  <meta name="theme-color" content="#11372f">
   <title>UPI checkout</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/checkout.js" defer></script>
 </head>
 <body>
+  <header class="checkout-header"><span class="header-brand"><span aria-hidden="true">↗</span> UPI Gateway</span><strong id="checkout-brand" hidden></strong></header>
   <main class="checkout">
     <aside class="summary" aria-labelledby="amount">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">↗</span><span>UPI Gateway<small>Merchant checkout</small></span></div>
       <div class="order">
         <p class="label" id="amount-label">Amount payable</p>
         <h1 id="amount">Loading…</h1>
         <dl id="order-details" hidden>
           <div><dt>Pay to</dt><dd id="merchant"></dd></div>
-          <div id="gateway-reference-row" hidden><dt>Order ID</dt><dd class="order-id" id="gateway-reference"></dd></div>
+          <div id="gateway-reference-row" hidden><dt>Order ID</dt><dd><span class="order-id" id="gateway-reference"></span></dd></div>
           <div><dt>Order reference</dt><dd id="reference"></dd></div>
           <div id="requested-row" hidden><dt>Requested amount</dt><dd id="requested"></dd></div>
         </dl>
@@ -37,6 +37,7 @@
         <a class="paylink" id="intent">Open UPI app <span aria-hidden="true">↗</span></a>
       </div>
       <button id="check" type="button" hidden>Check payment status</button>
+      <a class="paylink" id="return-to-store" referrerpolicy="no-referrer" hidden>Return to website <span aria-hidden="true">↗</span></a>
       <p class="advice" id="payment-advice">If your account was debited, wait for confirmation before paying again.</p>
     </section>
   </main>

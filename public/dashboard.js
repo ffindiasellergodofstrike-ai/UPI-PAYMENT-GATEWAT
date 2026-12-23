@@ -11,6 +11,7 @@ const statusLabels = {
 const state = { page: 1, pages: 1, enabled: false, signedIn: false, refresh: 0 };
 let toastTimer;
 let selected;
+let siteSnapshot = '';
 
 async function request(action, { data, query, key } = {}) {
   const headers = {};
@@ -41,6 +42,11 @@ function loginVisible(show) {
     $('export-form').reset();
     $('filters').reset();
     $('modal').close();
+    $('order-details-modal').close();
+    $('site-key-modal').close();
+    $('site-key-value').value = '';
+    $('site-list').replaceChildren();
+    siteSnapshot = '';
   }
   $('login').hidden = !show;
   $('workspace').hidden = show;
@@ -58,6 +64,7 @@ function renderOrders(result) {
   const { counts, orders, page, pages, collectedAmount } = result;
   state.page = page;
   state.pages = pages;
+  renderSites(result.sites ?? []);
   setGateway(result.paymentsEnabled);
   $('today').textContent = new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' }) + ' IST';
   $('order-count').textContent = counts[$('filters').elements.status.value];
@@ -165,9 +172,10 @@ function orderRow(order) {
     badge.title = 'The reported payment time overlaps a boundary of the reservation';
   }
   row.insertCell().append(badge);
-  row.insertCell().textContent = order.source === 'dashboard' ? 'Dashboard' : 'API';
+  row.insertCell().textContent = order.siteName || ({ dashboard: 'Dashboard', 'garena-shop': 'Garena Shop' }[order.source] ?? 'API');
   row.insertCell().textContent = time.format(order.createdAt);
   const actions = row.insertCell();
+  actions.append(button('Details', () => showOrderDetails(order)));
   if (state.enabled && order.status === 'pending' && order.canClose) {
     actions.append(button('Link', async () => {
       try { showLink(await request('dashboard-link', { data: { id: order.id } })); }
@@ -210,6 +218,74 @@ function button(label, click) {
   if (label === 'Mark failed') el.dataset.action = 'fail';
   el.addEventListener('click', click);
   return el;
+}
+
+function showOrderDetails(order) {
+  const fields = [
+    ['Gateway Order ID', order.gatewayReference], ['Internal order ID', order.id], ['Store reference', order.reference],
+    ['Website', order.siteName], ['Status', statusLabels[order.status]],
+    ['Requested amount', currency.format(order.requestedAmount)], ['Payable amount', currency.format(order.payableAmount)],
+    ['Payment method', 'UPI'], ['Verification source', order.verification?.replaceAll('_', ' ')],
+    ['UTR', order.utr], ['Created (IST)', time.format(order.createdAt)],
+    ['Paid (IST)', order.succeededAt ? time.format(order.succeededAt) : null],
+    ['Customer name', order.customer?.name], ['Mobile', order.customer?.mobile], ['Email', order.customer?.email],
+    ['Review reason', order.reviewReason?.replaceAll('_', ' ')]
+  ];
+  $('order-details-list').replaceChildren(...fields.filter(([, value]) => value).flatMap(([label, value]) => {
+    const term = document.createElement('dt');
+    const description = document.createElement('dd');
+    term.textContent = label;
+    description.textContent = value;
+    return [term, description];
+  }));
+  $('order-details-modal').showModal();
+}
+
+function renderSites(sites) {
+  const snapshot = JSON.stringify(sites);
+  if (snapshot === siteSnapshot) return;
+  siteSnapshot = snapshot;
+  for (const select of [$('filters').elements.website, $('link-website')]) {
+    const value = select.value;
+    const options = select.id === 'link-website'
+      ? [new Option('Direct payment link', ''), ...sites.filter(site => site.active).map(site => new Option(site.name, site.id))]
+      : [new Option('All websites', 'all'), new Option('Direct and legacy', 'legacy'), ...sites.map(site => new Option(site.name, site.id))];
+    select.replaceChildren(...options);
+    if (options.some(option => option.value === value)) select.value = value;
+  }
+  $('sites-empty').hidden = sites.length > 0;
+  $('site-list').replaceChildren(...sites.map(site => {
+    const row = document.createElement('li');
+    const title = document.createElement('strong');
+    const origin = document.createElement('small');
+    const controls = document.createElement('div');
+    title.textContent = site.name;
+    origin.textContent = site.origin + (site.active ? '' : ' · Disabled');
+    controls.className = 'heading-actions';
+    controls.append(button('Rotate key', () => {
+      if (window.confirm('Rotate the key for ' + site.name + '? Its current key will stop working.')) void updateSite(site.id, 'rotate');
+    }), button(site.active ? 'Disable' : 'Enable', () => void updateSite(site.id, site.active ? 'disable' : 'enable')));
+    row.append(title, origin, controls);
+    return row;
+  }));
+}
+
+function showSiteKey({ site, apiKey }) {
+  if (!state.signedIn || !apiKey) return;
+  $('site-key-value').value = apiKey;
+  $('site-key-note').textContent = 'Save the key for ' + site.name + ' in your storefront backend. It is displayed once.';
+  $('site-key-modal').showModal();
+}
+
+async function updateSite(id, operation) {
+  try {
+    const result = await request('dashboard-site-update', { data: { id, operation } });
+    showMessage('site-list-error');
+    showSiteKey(result);
+    await refresh();
+  } catch (error) {
+    showMessage('site-list-error', error.message);
+  }
 }
 
 async function refresh(page = state.page) {
@@ -305,8 +381,8 @@ function describeExport() {
   $('report-hint').textContent = fields.report.value === 'orders'
     ? 'One row per order, including name, mobile and email when provided.'
     : 'One row per mobile number, with the latest matching name and email. Orders without contacts are skipped.';
-  $('download-label').textContent = download ? 'Preparing file…' :
-    fields.format.value === 'xlsx' ? 'Download Excel' : 'Download CSV';
+  const labels = { xlsx: 'Download Excel', csv: 'Download CSV', txt: 'Download text report' };
+  $('download-label').textContent = download ? 'Preparing file…' : labels[fields.format.value];
 }
 
 $('export').addEventListener('click', () => {
@@ -314,6 +390,8 @@ $('export').addEventListener('click', () => {
   fields.search.value = $('filters').elements.search.value.trim();
   $('export-search').hidden = !fields.search.value;
   fields.status.value = $('filters').elements.status.value;
+  fields.website.replaceChildren(...Array.from($('filters').elements.website.options, option => option.cloneNode(true)));
+  fields.website.value = $('filters').elements.website.value;
   showMessage('export-error');
   updatePeriod();
   describeExport();
@@ -383,17 +461,32 @@ $('logout').addEventListener('click', async () => {
 
 $('new-link').addEventListener('click', () => {
   $('create-form').reset();
+  $('link-return-row').hidden = true;
   $('create-form').dataset.key = crypto.randomUUID();
   openModal('Create payment link', 'create-form');
 });
 onSubmit('create-form', 'modal-error', async fields => {
-  const { reference, amount, customerName: name, customerMobile: mobile, customerEmail: email } = fields;
+  const { reference, amount, siteId, returnUrl, customerName: name, customerMobile: mobile, customerEmail: email } = fields;
   const data = { reference, amount };
+  if (siteId) Object.assign(data, { siteId, ...(returnUrl && { returnUrl }) });
   if ([name, mobile, email].some(value => value.trim())) data.customer = { name, mobile, email };
   const created = await request('dashboard-create', { data, key: $('create-form').dataset.key });
   showLink(created);
   void refresh(1);
 });
+$('link-website').addEventListener('change', () => {
+  $('link-return-row').hidden = !$('link-website').value;
+  $('create-form').elements.returnUrl.value = '';
+});
+onSubmit('site-form', 'site-error', async data => {
+  showSiteKey(await request('dashboard-site-create', { data }));
+  $('site-form').reset();
+  await refresh();
+});
+$('close-details').addEventListener('click', () => $('order-details-modal').close());
+$('close-site-key').addEventListener('click', () => $('site-key-modal').close());
+$('site-key-modal').addEventListener('close', () => { $('site-key-value').value = ''; });
+$('copy-site-key').addEventListener('click', () => copy($('site-key-value').value));
 onSubmit('verify-form', 'modal-error', async data => {
   await request('dashboard-confirm', { data: { ...data, id: selected.id } });
   $('modal').close();
@@ -413,6 +506,7 @@ $('prev').addEventListener('click', () => refresh(state.page - 1));
 $('next').addEventListener('click', () => refresh(state.page + 1));
 $('filters').addEventListener('submit', event => { event.preventDefault(); void refresh(1); });
 $('filters').elements.status.addEventListener('change', () => refresh(1));
+$('filters').elements.website.addEventListener('change', () => refresh(1));
 for (const item of document.querySelectorAll('[data-page]')) {
   item.addEventListener('click', () => {
     for (const button of document.querySelectorAll('[data-page]')) {

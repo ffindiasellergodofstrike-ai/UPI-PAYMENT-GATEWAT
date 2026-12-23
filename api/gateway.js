@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import QRCode from 'qrcode';
 import { androidAlert } from '../server/alerts.mjs';
 import { fixedEqual, mac, requireBearer, secret, settings as readSettings, verificationModes } from '../server/config.mjs';
@@ -7,11 +8,13 @@ import { dbConfigured } from '../server/database.mjs';
 import { pollGmail, requireGmailPush, watchGmail } from '../server/gmail.mjs';
 import { amountPaise, digest, gatewayReferencePattern, merchantView, paymentStore, problem, view } from '../server/payments.mjs';
 import { retryEvents, sendEvent } from '../server/webhooks.mjs';
+import { newSiteKey, siteCredential, siteDetails, siteReturnUrl, siteUpdate, siteView } from '../server/storefronts.mjs';
 
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const referencePattern = /^[A-Za-z0-9_.:-]{1,100}$/;
 const dashboardActions = ['dashboard-login', 'dashboard-logout', 'dashboard-orders', 'dashboard-alerts', 'dashboard-create',
-  'dashboard-link', 'dashboard-confirm', 'dashboard-fail', 'dashboard-recheck', 'dashboard-gmail'];
+  'dashboard-link', 'dashboard-confirm', 'dashboard-fail', 'dashboard-recheck', 'dashboard-gmail',
+  'dashboard-site-create', 'dashboard-site-update'];
 
 function payload(req) {
   let data = req.body;
@@ -26,18 +29,26 @@ function payload(req) {
 }
 
 // Garena Shop polls its own orders. It has no access to the other merchant's data.
-function merchantSource(req) {
+async function merchantIdentity(req, store) {
+  const bearer = req.headers.authorization;
+  if (typeof bearer === 'string' && bearer.startsWith('Bearer gw_site_')) {
+    const { id, keyHash } = siteCredential(bearer.slice(7));
+    const site = await store.site(id);
+    if (!site?.active || !fixedEqual(keyHash, site.keyHash)) throw problem(401, 'Unauthorized');
+    return { source: 'storefront', site, siteKeyHash: keyHash };
+  }
   const shopKey = secret('GARENA_SHOP_API_KEY', false);
-  if (shopKey && fixedEqual(req.headers.authorization, 'Bearer ' + shopKey)) return 'garena-shop';
+  if (shopKey && fixedEqual(bearer, 'Bearer ' + shopKey)) return { source: 'garena-shop' };
   requireBearer(req, 'GATEWAY_API_KEY');
-  return 'api';
+  return { source: 'api' };
 }
 
 async function merchantOrder(req, store, id, allowGatewayReference = false) {
-  const source = merchantSource(req);
+  const { source, site } = await merchantIdentity(req, store);
   const order = allowGatewayReference && typeof id === 'string' && gatewayReferencePattern.test(id)
     ? await store.getByGatewayReference(id) : await getOrder(store, id);
-  if (!order || (order.source === 'garena-shop') !== (source === 'garena-shop')) throw problem(404, 'Order not found');
+  if (!order || (order.siteId ?? null) !== (site?.id ?? null) ||
+      (order.source === 'garena-shop') !== (source === 'garena-shop')) throw problem(404, 'Order not found');
   return order;
 }
 
@@ -111,7 +122,8 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         requireSession(req, now);
       }
       const enabled = process.env.GATEWAY_V2_ENABLED === 'true';
-      if (!deps.dbConfigured() || (!enabled && !['dashboard-orders', 'dashboard-alerts', 'dashboard-gmail', 'cron'].includes(action))) {
+      if (!deps.dbConfigured() || (!enabled && !['dashboard-orders', 'dashboard-alerts', 'dashboard-gmail', 'cron',
+        'dashboard-site-create', 'dashboard-site-update'].includes(action))) {
         throw problem(503, 'Gateway setup incomplete');
       }
       const settings = deps.readSettings();
@@ -125,8 +137,22 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         autoConfirm: Boolean(settings.gmailAutoConfirm)
       });
       if (action === 'dashboard-orders') {
-        return send(200, { ...orderList(await store.orders(), req.query, now), paymentsEnabled: enabled,
-          deviceId: process.env.ANDROID_DEVICE_ID || null });
+        const [orders, sites] = await Promise.all([store.orders(), store.sites()]);
+        return send(200, { ...orderList(orders, req.query, now), paymentsEnabled: enabled,
+          sites: Object.values(sites ?? {}).map(siteView), deviceId: process.env.ANDROID_DEVICE_ID || null });
+      }
+      if (action === 'dashboard-site-create') {
+        const details = siteDetails(payload(req));
+        const id = randomBytes(16).toString('hex');
+        const apiKey = newSiteKey(id);
+        const site = await store.createSite({ id, ...details, active: true, keyHash: digest(apiKey) });
+        return send(201, { site: siteView(site), apiKey });
+      }
+      if (action === 'dashboard-site-update') {
+        const update = siteUpdate(payload(req));
+        const apiKey = update.operation === 'rotate' ? newSiteKey(update.id) : null;
+        const site = await store.updateSite({ ...update, ...(apiKey && { keyHash: digest(apiKey) }) });
+        return send(200, { site: siteView(site), ...(apiKey && { apiKey }) });
       }
       if (action === 'dashboard-link') return send(200, await paymentInstructions(await getOrder(store, payload(req).id), settings));
       if (action === 'dashboard-fail') {
@@ -179,15 +205,14 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       }
       if (action === 'status') {
         const order = await merchantOrder(req, store, req.query.id);
-        if (order.source === 'garena-shop') {
-          return send(200, req.query.qr === '1' ? await paymentInstructions(order, settings) : view(order, now));
-        }
+        if (req.query.qr === '1' && (order.siteId || order.source === 'garena-shop')) return send(200, await paymentInstructions(order, settings));
+        if (order.source === 'garena-shop') return send(200, view(order, now));
         return send(200, merchantView(order, now));
       }
       if (action === 'fail') {
         const data = payload(req);
         const order = await merchantOrder(req, store, data.id);
-        if (order.source === 'garena-shop' && data.reference !== order.reference) throw problem(409, 'Order mismatch');
+        if ((order.siteId || order.source === 'garena-shop') && data.reference !== order.reference) throw problem(409, 'Order mismatch');
         return send(200, view(await store.fail(order.id, now), now));
       }
       if (action === 'checkout') {
@@ -197,7 +222,8 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         }
         const order = await getOrder(store, data.id);
         return send(200, { ...await paymentInstructions(order, settings),
-          merchantName: order.account === settings.account ? settings.name : null });
+          merchantName: order.account === settings.account ? settings.name : null,
+          ...(order.siteName && { siteName: order.siteName }), ...(order.returnUrl && { returnUrl: order.returnUrl }) });
       }
       if (action === 'android') {
         const alert = readAndroid(req, payload(req), now);
@@ -219,9 +245,16 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         return send(200, view(order));
       }
 
-      const source = dashboard ? 'dashboard' : merchantSource(req);
       secret('GATEWAY_SIGNING_SECRET');
       const data = payload(req);
+      let identity = dashboard ? { source: 'dashboard' } : await merchantIdentity(req, store);
+      if (dashboard && data.siteId) {
+        if (typeof data.siteId !== 'string' || !/^[a-f0-9]{32}$/.test(data.siteId)) throw problem(400, 'Invalid website');
+        const site = await store.site(data.siteId);
+        if (!site?.active) throw problem(400, 'Choose an active website');
+        identity = { source: 'dashboard', site };
+      }
+      const { source, site, siteKeyHash } = identity;
       const key = req.headers['idempotency-key'];
       if (typeof key !== 'string' || !referencePattern.test(key) || typeof data.reference !== 'string' ||
           !referencePattern.test(data.reference) || (data.currency !== undefined && data.currency !== 'INR')) {
@@ -230,7 +263,8 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       const customer = customerDetails(data.customer);
       const { order, created } = await store.create({
         // Slash is outside the public idempotency key alphabet.
-        key: source === 'garena-shop' ? 'garena-shop/' + key : key,
+        key: site ? 'website/' + site.id + '/' + key : source === 'garena-shop' ? 'garena-shop/' + key : key,
+        siteId: site?.id, siteKeyHash, returnUrl: siteReturnUrl(data.returnUrl, site),
         reference: data.reference, amount: amountPaise(data.amount), customer, now, source
       });
       return send(created ? 201 : 200, {

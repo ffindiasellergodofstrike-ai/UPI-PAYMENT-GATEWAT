@@ -15,16 +15,16 @@ function midnight(date) {
 }
 
 export function exportOptions(body) {
-  if (!['customers', 'orders'].includes(body?.report) || !['xlsx', 'csv'].includes(body.format)) {
+  if (!['customers', 'orders'].includes(body?.report) || !['xlsx', 'csv', 'txt'].includes(body.format)) {
     throw problem(400, 'Choose a report and file format.');
   }
-  const { report, format, from, to, status, search } = body;
+  const { report, format, from, to, status, search, website } = body;
   const all = from === undefined && to === undefined;
   const start = all ? -Infinity : midnight(from);
   const end = all ? Infinity : midnight(to) + DAY;
   if (start >= end) throw problem(400, 'Start date must be on or before end date.');
   const range = all ? 'all' : from + '_to_' + to;
-  return { report, format, start, end, status, search, name: report + '_' + range + '.' + format };
+  return { report, format, start, end, status, search, website, name: report + '_' + range + '.' + format };
 }
 
 const contact = customer => [customer?.name ?? '', customer?.mobile ?? '', customer?.email ?? ''];
@@ -50,12 +50,13 @@ function customers(orders) {
 function orderDetails(orders) {
   return {
     headers: [...customerHeaders, 'Reference', 'Order ID', 'Status', 'Requested (INR)', 'Payable (INR)',
-      'UTR', 'Source', 'Created (IST)', 'Paid (IST)', 'Verification', 'Review reason'],
-    widths: [...customerWidths, 24, 40, 15, 19, 18, 18, 16, 24, 24, 25, 25],
+      'UTR', 'Source', 'Created (IST)', 'Paid (IST)', 'Verification', 'Review reason', 'Gateway Order ID', 'Website'],
+    widths: [...customerWidths, 24, 40, 15, 19, 18, 18, 16, 24, 24, 25, 25, 24, 24],
     rows: orders.map(order => [
       ...contact(order.customer), order.reference, order.id, order.status,
       order.requestedAmount, order.payableAmount, order.utr ?? '', order.source,
-      timestamp(order.createdAt), timestamp(order.succeededAt), order.verification ?? '', order.reviewReason ?? ''
+      timestamp(order.createdAt), timestamp(order.succeededAt), order.verification ?? '', order.reviewReason ?? '',
+      order.gatewayReference ?? '', order.siteName ?? ''
     ])
   };
 }
@@ -92,6 +93,11 @@ export async function exportFile(orders, options, now) {
     const lines = [table.headers, ...table.rows].map(row => row.map(csvCell).join(','));
     data = Buffer.from('\uFEFF' + lines.join('\r\n') + '\r\n');
     type = 'text/csv; charset=utf-8';
+  } else if (format === 'txt') {
+    const records = table.rows.map(row => table.headers.map((header, index) =>
+      header + ': ' + String(row[index]).replace(/[\r\n\t\p{Cf}]/gu, ' ')).join('\n'));
+    data = Buffer.from(records.join('\n\n') + '\n');
+    type = 'text/plain; charset=utf-8';
   } else {
     data = await spreadsheet(table, report === 'customers' ? 'Customers' : 'Orders');
     type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';

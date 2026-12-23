@@ -33,6 +33,7 @@
       <nav aria-label="Dashboard navigation">
         <button type="button" data-page="orders" aria-current="page"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM2 10h20M6 15h4"/></svg> Payments</button>
         <button type="button" data-page="developers"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg> Developers</button>
+        <button type="button" data-page="sites"><span class="nav-envelope" aria-hidden="true">⌘</span> Websites</button>
         <button type="button" data-page="gmail"><span class="nav-envelope" aria-hidden="true">✉</span> <span>Email<span class="wide"> verification</span></span></button>
         <button type="button" data-page="android"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2h10a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1ZM11 18h2"/></svg> <span>Android<span class="wide"> observer</span></span></button>
       </nav>
@@ -66,6 +67,7 @@
                 <option value="all">All statuses</option><option value="pending">Awaiting payment</option>
                 <option value="succeeded">Successful</option><option value="expired">Expired</option><option value="failed">Failed</option>
               </select>
+              <select name="website" aria-label="Filter by website"><option value="all">All websites</option><option value="legacy">Direct and legacy</option></select>
               <button type="submit" class="secondary">Search</button>
             </form>
             <div class="table-scroll">
@@ -76,12 +78,31 @@
           </section>
         </section>
 
+        <section id="sites-page" hidden>
+          <div class="page-heading"><div><h1>Websites</h1><p>Connect each website using its own server API key.</p></div></div>
+          <div class="developer-grid">
+            <form id="site-form" class="panel documentation site-form">
+              <h2>Add a website</h2>
+              <label>Website name<input name="name" maxlength="80" required placeholder="My store"></label>
+              <label>Website origin<input name="origin" type="url" maxlength="1024" required placeholder="https://shop.example.com"></label>
+              <p id="site-error" class="error" role="alert" hidden></p>
+              <button type="submit" class="primary">Create website key</button>
+            </form>
+            <section class="panel documentation" aria-labelledby="managed-sites-title">
+              <h2 id="managed-sites-title">Connected websites</h2>
+              <p id="sites-empty">No websites added yet.</p>
+              <ul id="site-list" class="site-list"></ul>
+              <p id="site-list-error" class="error" role="alert" hidden></p>
+            </section>
+          </div>
+        </section>
+
         <section id="developers-page" hidden>
           <div class="page-heading"><div><h1>Developers</h1><p>Connect your storefront backend to the gateway.</p></div></div>
           <div class="developer-grid">
             <article class="panel documentation">
               <h2>Create a payment</h2>
-              <p>Authenticate with <code>GATEWAY_API_KEY</code> on your server. Use one idempotency key per checkout attempt. Redirect the customer to the returned <code>checkoutUrl</code>.</p>
+              <p>Use your website API key on your server and one idempotency key per order attempt. Redirect to the branded <code>checkoutUrl</code> or render the returned UPI QR on your own checkout.</p>
               <pre id="api-example"></pre>
               <button type="button" id="copy-example" class="secondary">Copy example</button>
             </article>
@@ -89,7 +110,7 @@
               <h2>Check status and webhooks</h2>
               <p>Use <code>POST /api/gateway?action=verify</code> with the same bearer key, the order UUID or displayed GWP ID, storefront reference, exact payable amount, and currency. Fulfil when <code>verified</code> is true.</p>
               <p>For status polling, use <code>GET /api/gateway?action=status&amp;id=&lt;id&gt;</code>.</p>
-              <p>Poll status from your server every 5 seconds while the customer is paying. Configure <code>MERCHANT_WEBHOOK_URL</code> for signed <code>payment.succeeded</code> events as soon as a payment is confirmed.</p>
+              <p>Poll from your server every 5 seconds while the customer is paying. If you send a <code>returnUrl</code> on your registered website, verify the order on your server after the customer returns.</p>
               <pre id="verify-api-example"></pre>
               <button type="button" id="copy-verify-example" class="secondary">Copy verification example</button>
               <a class="secondary" href="https://github.com/ffindiasellergodofstrike-ai/UPI-PAYMENT-GATEWAT/blob/main/docs/API.md">Integration guide ↗</a>
@@ -158,7 +179,7 @@
           <option value="orders">Orders</option><option value="customers">Customers</option>
         </select></label>
         <label>File format<select name="format">
-          <option value="xlsx">Excel (.xlsx)</option><option value="csv">CSV (.csv)</option>
+          <option value="xlsx">Excel (.xlsx)</option><option value="csv">CSV (.csv)</option><option value="txt">Text (.txt)</option>
         </select></label>
       </div>
       <p class="hint" id="report-hint"></p>
@@ -177,6 +198,7 @@
         <label>Through<input type="date" name="to" required></label>
       </div>
       <label>Payment status<select name="status"></select></label>
+      <label>Website<select name="website"></select></label>
       <label id="export-search" hidden>Search filter<input name="search" type="search" maxlength="100"></label>
       <p class="hint">Includes all matching pages. Unpaid expired and failed orders are removed after 7 days.</p>
       <p id="export-error" class="error" role="alert" hidden></p>
@@ -189,6 +211,8 @@
     <form id="create-form" hidden>
       <label>Order reference<input name="reference" required maxlength="100" pattern="[A-Za-z0-9_.:\-]+" placeholder="ORD-1001"></label>
       <label>Requested amount (INR)<input name="amount" required inputmode="decimal" placeholder="550.00"></label>
+      <label>Website<select name="siteId" id="link-website"><option value="">Direct payment link</option></select></label>
+      <label id="link-return-row" hidden>Return URL<input name="returnUrl" type="url" maxlength="1024" placeholder="https://shop.example.com/orders/1001"></label>
       <fieldset class="customer-fields">
         <legend>Customer details</legend>
         <label>Name<input name="customerName" autocomplete="name" maxlength="100"></label>
@@ -217,6 +241,16 @@
       <button type="submit" class="danger">Mark failed</button>
     </form>
     <p id="modal-error" class="error" role="alert" hidden></p>
+  </dialog>
+  <dialog id="order-details-modal" aria-labelledby="order-details-title">
+    <header class="dialog-header"><h2 id="order-details-title">Payment details</h2><button type="button" class="secondary" id="close-details" aria-label="Close payment details">×</button></header>
+    <dl id="order-details-list" class="details-list"></dl>
+  </dialog>
+  <dialog id="site-key-modal" aria-labelledby="site-key-title">
+    <header class="dialog-header"><h2 id="site-key-title">Website API key</h2><button type="button" class="secondary" id="close-site-key" aria-label="Close website API key">×</button></header>
+    <p id="site-key-note" class="hint"></p>
+    <label>API key<input id="site-key-value" type="text" readonly autocomplete="off" spellcheck="false"></label>
+    <button type="button" class="primary" id="copy-site-key">Copy API key</button>
   </dialog>
 </body>
 </html>
