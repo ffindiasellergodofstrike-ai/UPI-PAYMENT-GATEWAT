@@ -183,6 +183,25 @@ test('Paytm plain-text and HTML receipts preserve paise, merchant and IST receip
   assert.equal(parse(unauthenticated), null);
 });
 
+test('Paytm receipts read each amount and order ID from the message', () => {
+  const examples = [
+    ['1', '1.00', 100, 'MOB123456789ABC'],
+    ['100.00', '100', 10_000, 'GWP00000000000215'],
+    ['1,000.00', '1,000', 100_000, 'GWP93281700147300'],
+    ['400.5', '400.50', 40_050, 'shop-400-A8'],
+    ['499.99', '499.99', 49_999, '4128b8d9e7124169a216b24d3458b5f0']
+  ];
+  for (const [subjectAmount, bodyAmount, expectedPaise, paytmId] of examples) {
+    const message = paytmReceipt({ subjectAmount, bodyAmount, paytmId, html: true });
+    const receipt = gmailAlert(message, [paytmSender], 'GARENA STORE');
+    assert.equal(receipt.amountPaise, expectedPaise);
+    assert.equal(receipt.paytmReceiptId, paytmId.toLowerCase());
+  }
+  for (const [subjectAmount, bodyAmount] of [['1,00.00', '100'], ['100.00', '10,,0'], ['499.00', '499.01']]) {
+    assert.equal(gmailAlert(paytmReceipt({ subjectAmount, bodyAmount }), [paytmSender], 'GARENA STORE'), null);
+  }
+});
+
 test('Paytm email confirms ₹1.07 directly and duplicate receipts cannot verify a second order', async () => {
   const db = memoryDatabase();
   const store = paymentStore({ ...config, gmailAutoConfirm: true }, db);

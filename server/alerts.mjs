@@ -7,9 +7,11 @@ const ignored = /\b(?:refund(?:ed)?|reversal|reversed|settlement|settled|payout|
 const amountPattern = '(?:₹\\s*|INR\\s*|Rs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)(?![0-9.])';
 const referencePattern = /\b(?:UTR|RRN|UPI\s*(?:ref(?:erence)?|transaction\s*id))\s*(?:no\.?\s*)?[:#-]?\s*(\d{12})\b/i;
 const receiptDate = '([a-z]{3})\\s+(\\d{1,2}),\\s+(\\d{4}),\\s+(\\d{1,2}):(\\d{2})\\s*(AM|PM)';
-const receiptSubject = new RegExp('^Rs\\.\\s*([\\d,]+\\.\\d{2})\\s+paid at\\s+' + receiptDate + '$', 'i');
-const receiptId = 'MOB[a-z0-9]{10,40}|GWP(?:\\s*\\d){14}|[a-f0-9](?:\\s*[a-f0-9]){31}';
+const receiptAmount = '((?:\\d{1,3}(?:,\\d{3})+|\\d{1,2}(?:,\\d{2})+,\\d{3}|\\d+)(?:\\.\\d{1,2})?)';
+const receiptSubject = new RegExp('^Rs\\.\\s*' + receiptAmount + '\\s+paid at\\s+' + receiptDate + '$', 'i');
+const receiptId = 'GWP(?:\\s*\\d){14}|[a-f0-9](?:\\s*[a-f0-9]){31}|[a-z0-9][a-z0-9_-]{0,99}';
 const receiptRecipient = new RegExp('^In Account of[ \\t]*\\n([^\\n]+)\\n+' + receiptDate + '\\s*\\n+Order ID:[ \\t]*(' + receiptId + ')[ \\t]*$', 'im');
+const receiptCredit = new RegExp('^Payment Received\\s+₹\\s*' + receiptAmount + '(?:[ \\t]*[✓✔✅])?[ \\t]*$', 'gim');
 function parseAmount(text, hindiCredit = false) {
   if (!text || ignored.test(text) || (!hindiCredit && !/\b(?:received|credited)\b/i.test(text))) return null;
   try {
@@ -124,7 +126,7 @@ function paytmEmailReceipt(message, subject, plain, receivedAt, merchant) {
     ]
   });
   const body = raw.split(/\r?\n/).map(line => line.trim().replace(/[ \u00a0\t]+/g, ' ')).filter(Boolean).join('\n');
-  const credits = [...body.matchAll(/^Payment Received\s+₹\s*([\d,]+(?:\.\d{1,2})?)(?:[ \t]*[✓✔✅])?[ \t]*$/gim)];
+  const credits = [...body.matchAll(receiptCredit)];
   const recipients = [...body.matchAll(new RegExp(receiptRecipient, 'gim'))];
   if (credits.length !== 1 || recipients.length !== 1 || !/^From\s+[^\n]*\bUPI\b[^\n]*$/im.test(body)) return null;
   const [, account, ...receipt] = recipients[0];

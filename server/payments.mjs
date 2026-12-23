@@ -319,7 +319,7 @@ function applyPaytmReceipt(state, alert, settings, now, start, end) {
   let candidates;
   const matches = order => order && order.account === settings.account && order.payablePaise === alert.amountPaise &&
     start < reservationEnd(order) && end >= order.createdAt;
-  if (alert.paytmReceiptId.startsWith('mob')) {
+  if (/^mob[a-z0-9]{10,40}$/.test(alert.paytmReceiptId)) {
     // Older links lack a gateway reference. Count all overlapping reservations before falling back to amount.
     candidates = Object.values(state.orders).filter(matches);
     if (candidates.length === 1 && candidates[0].gatewayReference) {
