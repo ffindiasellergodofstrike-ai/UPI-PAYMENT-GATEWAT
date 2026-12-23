@@ -15,6 +15,7 @@ const now = Date.parse('2026-08-27T13:08:25.000Z');
 const key = 'test-only-merchant-key-of-sufficient-length';
 Object.assign(process.env, {
   GATEWAY_V2_ENABLED: 'true', GATEWAY_API_KEY: key, GATEWAY_ADMIN_KEY: 'admin-' + key,
+  ANDROID_AUTO_CONFIRM: 'true', GMAIL_AUTO_CONFIRM: 'true',
   GATEWAY_SIGNING_SECRET: 'checkout-' + key, MERCHANT_WEBHOOK_SECRET: 'webhook-' + key,
   ANDROID_DEVICE_ID: 'android-test', ANDROID_OBSERVER_SECRET: 'observer-' + key, CRON_SECRET: 'cron-' + key
 });
@@ -524,6 +525,57 @@ function request(handler, action, method, { body, headers = {}, id } = {}) {
     json(json) { return { status, json, headers: responseHeaders }; }
   });
 }
+
+test('Vercel switches independently stop Android processing and Gmail push or scheduled scans', async t => {
+  const names = ['ANDROID_AUTO_CONFIRM', 'GMAIL_AUTO_CONFIRM', 'GMAIL_PUBSUB_TOPIC'];
+  const original = Object.fromEntries(names.map(name => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  process.env.ANDROID_AUTO_CONFIRM = 'false';
+  process.env.GMAIL_PUBSUB_TOPIC = 'projects/test/topics/gmail';
+  let scans = 0;
+  let watches = 0;
+  let maintained = 0;
+  const handler = gateway({
+    dbConfigured: () => true,
+    readSettings: () => config,
+    paymentStore: () => ({ async maintain() { maintained++; } }),
+    requireGmailPush: async () => {},
+    pollGmail: async () => { scans++; return { enabled: true }; },
+    watchGmail: async () => { watches++; return { enabled: true }; },
+    retryEvents: async () => {}
+  });
+  const push = action => request(handler, action, 'POST', { body: {} });
+  const cron = () => request(handler, 'cron', 'GET', { headers: { authorization: 'Bearer cron-' + key } });
+  assert.deepEqual((await push('android')).json, { result: 'ignored', reason: 'android_disabled' });
+  assert.deepEqual((await push('gmail-push')).json, { received: true });
+  assert.equal((await cron()).json.gmailWatch.enabled, true);
+  assert.deepEqual([scans, watches, maintained], [2, 1, 1]);
+
+  process.env.ANDROID_AUTO_CONFIRM = 'true';
+  process.env.GMAIL_AUTO_CONFIRM = 'false';
+  assert.equal((await push('android')).status, 401);
+  assert.deepEqual((await push('gmail-push')).json, { received: true, reason: 'gmail_disabled' });
+  const disabledCron = await cron();
+  assert.equal(disabledCron.json.gmail.enabled, false);
+  assert.equal(disabledCron.json.gmailWatch.enabled, false);
+  assert.deepEqual([scans, watches, maintained], [2, 1, 2]);
+});
+
+test('Concurrent Android and Gmail confirmation produces one successful order and one event', async () => {
+  const store = paymentStore({ ...config, autoConfirm: true, gmailAutoConfirm: true }, memoryDatabase());
+  const { order } = await store.create(orderInput('both-channels'));
+  const android = paidAlert(order, { occurredAt: now - 1000 });
+  const gmail = { ...android, source: 'gmail', eventId: 'same-transfer-email', paytmReceiptId: order.gatewayReference.toLowerCase() };
+  const results = await Promise.all([store.observe(android, now), store.observe(gmail, now)]);
+  assert.equal(results.filter(result => result.result === 'succeeded').length, 1);
+  assert.equal((await store.get(order.id)).status, 'succeeded');
+  assert.deepEqual(Object.keys(await store.outbox()), [digest(order.id + ':payment.succeeded')]);
+});
 
 test('authenticated Gmail push confirms an exact referenced credit and the merchant verifies it once', async t => {
   const settings = { ...config, gmailAutoConfirm: true };

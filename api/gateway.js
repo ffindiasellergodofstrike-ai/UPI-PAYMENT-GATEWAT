@@ -1,6 +1,6 @@
 import QRCode from 'qrcode';
 import { androidAlert } from '../server/alerts.mjs';
-import { fixedEqual, mac, requireBearer, secret, settings as readSettings } from '../server/config.mjs';
+import { fixedEqual, mac, requireBearer, secret, settings as readSettings, verificationModes } from '../server/config.mjs';
 import { closeSession, openSession, observerLog, orderList, requireSameOrigin, requireSession } from '../server/dashboard.mjs';
 import { customerDetails } from '../server/customer.mjs';
 import { dbConfigured } from '../server/database.mjs';
@@ -94,6 +94,9 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       if (!dashboard && !['create', 'status', 'verify', 'checkout', 'android', 'gmail-push', 'confirm', 'fail', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');
       const read = ['cron', 'status', 'dashboard-orders', 'dashboard-alerts', 'dashboard-gmail'].includes(action);
       if (req.method !== (read ? 'GET' : 'POST')) throw problem(405, 'Method not allowed');
+      const { autoConfirm, gmailAutoConfirm } = verificationModes();
+      if (action === 'android' && !autoConfirm) return send(200, { result: 'ignored', reason: 'android_disabled' });
+      if (action === 'gmail-push' && !gmailAutoConfirm) return send(200, { received: true, reason: 'gmail_disabled' });
       const now = Date.now();
       if (dashboard) {
         if (!read) requireSameOrigin(req);
@@ -147,8 +150,8 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         requireBearer(req, 'CRON_SECRET');
         if (!enabled) return send(200, { maintenance: 'skipped while payments are disabled' });
         const results = await Promise.allSettled([
-          scanGmail(), deps.retryEvents(store, settings, now),
-          process.env.GMAIL_PUBSUB_TOPIC ? (deps.watchGmail ?? watchGmail)() : { enabled: false }
+          gmailAutoConfirm ? scanGmail() : { enabled: false }, deps.retryEvents(store, settings, now),
+          gmailAutoConfirm && process.env.GMAIL_PUBSUB_TOPIC ? (deps.watchGmail ?? watchGmail)() : { enabled: false }
         ]);
         const [gmail, webhooks, watch] = results;
         await store.maintain(now);

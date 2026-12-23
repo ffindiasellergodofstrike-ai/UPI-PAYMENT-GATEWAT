@@ -5,13 +5,13 @@ The gateway keeps the Android notification path and exact payable amount, includ
 ## 1. Prepare Vercel
 
 1. Use a Vercel project connected to the gateway repository with Node.js 24. Start with a separate test deployment, Firebase database, receiving account and merchant inbox. The production mailbox watch can continue serving the existing gateway during testing.
-2. In **Settings → Environment Variables**, configure the matching environment using [the variable template](../.env.example). Keep the existing Firebase credentials, `PAYTM_UPI_ID`, `PAYTM_PAYEE_NAME`, gateway secrets and Android device settings for an existing installation. `APP_BASE_URL` is the exact HTTPS gateway origin. Keep `ANDROID_AUTO_CONFIRM=true` for automatic confirmation from the signed phone observer.
+2. In **Settings → Environment Variables**, configure the matching environment using [the variable template](../.env.example). Keep the existing Firebase credentials, `PAYTM_UPI_ID`, `PAYTM_PAYEE_NAME` and gateway secrets for an existing installation. `APP_BASE_URL` is the exact HTTPS gateway origin. For Gmail-only mode, set `ANDROID_AUTO_CONFIRM=false` and `GMAIL_AUTO_CONFIRM=true`.
 3. Configure a separate `CRON_SECRET` and set `GATEWAY_V2_ENABLED=true` when the environment is ready. Deploy after changing environment variables. If an external service needs to reach the preview, configure access to the Gmail push URL on that test deployment so Pub/Sub can reach it. The route itself validates the Google push identity.
 
 ## 2. Authorize read-only Gmail access
 
 1. In Google Cloud, enable **Gmail API** and **Pub/Sub**. Configure the Google OAuth consent screen for the account that receives Paytm payment emails.
-2. Create a Google OAuth client. Use an OAuth authorization-code flow with offline access and scope `https://www.googleapis.com/auth/gmail.readonly`. For a one-time setup with Google's OAuth Playground, register `https://developers.google.com/oauthplayground` on a web OAuth client and select **Use your own OAuth credentials** before authorizing. A consent screen in Testing can issue refresh tokens that expire after seven days, so use an appropriate consent configuration for a continuously running gateway.
+2. In **Google Auth Platform → Clients**, create a **Web application** OAuth client and copy its client ID and client secret. Use an OAuth authorization-code flow with offline access and scope `https://www.googleapis.com/auth/gmail.readonly`. For a one-time setup with [Google OAuth Playground](https://developers.google.com/oauthplayground), register `https://developers.google.com/oauthplayground` as an authorized redirect URI. In the Playground settings select **Use your own OAuth credentials**, paste the two OAuth client values there, authorize the Gmail read-only scope with the merchant mailbox, then exchange the authorization code and copy the refresh token into Vercel. A consent screen in Testing can issue refresh tokens that expire after seven days, so use an appropriate consent configuration for a continuously running gateway.
 3. Add `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET` and `GMAIL_REFRESH_TOKEN` in Vercel. Set `GMAIL_MAILBOX` to the actual mailbox address. Under Gmail **Show original**, read the exact Paytm sender email and enter it in `GMAIL_ALERT_SENDERS`. Set `GMAIL_PAYTM_MERCHANT_NAME` to the receipt's **In Account of** value if it differs from `PAYTM_PAYEE_NAME`. Set `GMAIL_AUTO_CONFIRM=true` for the test environment. Optionally set `GMAIL_ALERT_LABEL_ID` to a Gmail label that receives Paytm credit emails.
 
 ## 3. Enable immediate inbox notifications
@@ -36,3 +36,11 @@ The included daily Vercel cron renews the watch and provides a fallback scan. Gm
 4. Test one payment with Android running, then one while its delivery is delayed. Compare the test Paytm email **Order ID** to the `GWP` ID shown in checkout and confirm the status endpoint and webhook both report the exact payable amount. After Android reconnects, check that the same payment produced one success event.
 
 A checkout can expire before an email arrives. A delayed trusted receipt can still confirm the original order when its recorded payment time fits the reserved QR window. Match results that cannot establish an exact eligible payment leave the order unpaid.
+
+## Switch verification sources
+
+Set `ANDROID_AUTO_CONFIRM=false` to ignore Android observer requests before recording any evidence. The app can stay installed on an unrooted phone. If you enable it later, set `ANDROID_AUTO_CONFIRM=true` and configure `ANDROID_DEVICE_ID` and `ANDROID_OBSERVER_SECRET` to match the app.
+
+Set `GMAIL_AUTO_CONFIRM=false` to pause Gmail push processing, scheduled mailbox scans and watch renewal. To resume Gmail, set it to `true`, redeploy and run `/api/maintenance` to register or renew the watch. Vercel applies flag changes to the next deployment.
+
+Both sources update the same Firebase order. A transaction commits success and its webhook together, so a second valid signal for that order cannot create another success event.

@@ -21,6 +21,13 @@ export function requireBearer(req, key) {
   if (!fixedEqual(req.headers.authorization, 'Bearer ' + secret(key))) throw problem(401, 'Unauthorized');
 }
 
+export function verificationModes() {
+  return {
+    autoConfirm: process.env.ANDROID_AUTO_CONFIRM === 'true',
+    gmailAutoConfirm: process.env.GMAIL_AUTO_CONFIRM === 'true'
+  };
+}
+
 export function settings() {
   const vpa = process.env.PAYTM_UPI_ID?.trim();
   const name = process.env.PAYTM_PAYEE_NAME?.trim();
@@ -34,8 +41,7 @@ export function settings() {
   if (webhookUrl) secret('MERCHANT_WEBHOOK_SECRET');
   return {
     vpa, name, origin: origin.origin, webhookUrl, account: digest(vpa.toLowerCase()),
-    autoConfirm: process.env.ANDROID_AUTO_CONFIRM === 'true',
-    gmailAutoConfirm: process.env.GMAIL_AUTO_CONFIRM === 'true'
+    ...verificationModes()
   };
 }
 

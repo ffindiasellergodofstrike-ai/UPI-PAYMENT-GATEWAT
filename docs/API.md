@@ -169,7 +169,7 @@ Pass the untouched request body as a Buffer. Validate the event type and find th
 | `POST /api/gateway?action=android` | Android relay only. Signs `<deviceId>.<Unix seconds>.<payload JSON string>` with `ANDROID_OBSERVER_SECRET`. Body contains `deviceId` and `payload`, the exact JSON string for the Paytm snapshot. Headers are `X-Observer-Timestamp` and `X-Observer-Signature` (hex). |
 | `GET /api/gateway?action=health` | Public service check returns `ok` and `paymentsEnabled`. |
 | `GET /api/maintenance` | `Authorization: Bearer <CRON_SECRET>`. Scans Gmail, renews the Gmail watch when configured, retries webhooks and cleans up expired data. |
-| `POST /api/gateway?action=gmail-push` | Accepts authenticated, wrapped Google Pub/Sub notifications for the configured Gmail subscription and mailbox. A notification triggers an inbox scan. |
+| `POST /api/gateway?action=gmail-push` | Accepts authenticated, wrapped Google Pub/Sub notifications for the configured Gmail subscription and mailbox when `GMAIL_AUTO_CONFIRM=true`. When disabled, acknowledges push delivery without scanning the inbox. |
 
 Common errors return JSON containing `error`.
 
