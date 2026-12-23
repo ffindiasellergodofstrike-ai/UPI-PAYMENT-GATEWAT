@@ -30,7 +30,7 @@ async function check() {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ id, token }),
-      cache: 'no-store'
+      cache: 'no-store', signal: AbortSignal.timeout(8000)
     });
     const order = await response.json();
     if (!response.ok) throw Error(order.error || 'Request failed');
@@ -56,12 +56,12 @@ async function check() {
       document.title = 'Payment successful · UPI Gateway';
       $('check').hidden = true;
       done = true;
-    } else if (order.status === 'detected') {
-      showStatus('Payment detected. Verification is pending.');
     } else if (order.status === 'expired') {
-      showStatus('QR expired. If the status is still pending after paying, contact the merchant with your receipt.');
+      showStatus('QR expired. Already paid? We’ll keep checking while this page is open.');
     } else if (order.status === 'failed') {
       showStatus('This payment link is closed. Ask the merchant for a new link if you still need to pay.');
+    } else if (order.status === 'pending' && !order.upiUri) {
+      showStatus('Waiting for payment confirmation.');
     } else if (order.upiUri && /^upi:\/\/pay\?/.test(order.upiUri) &&
         /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(order.qr)) {
       $('qr').src = order.qr;
@@ -74,7 +74,7 @@ async function check() {
     }
   } catch (error) {
     current = null;
-    showStatus(error.message);
+    showStatus(error.name === 'TimeoutError' ? 'Status check timed out. We’ll try again.' : error.message);
     $('payment').hidden = true;
     $('intent').removeAttribute('href');
     $('check').hidden = false;
@@ -86,9 +86,19 @@ async function check() {
 
 $('check').addEventListener('click', check);
 if (/^[a-f0-9-]{36}$/.test(id || '') && /^[a-f0-9]{64}$/.test(token || '')) {
-  check();
+  let lastCheck = 0;
+  function poll() {
+    if (done || busy || document.hidden) return;
+    lastCheck = Date.now();
+    void check();
+  }
+  poll();
+  document.addEventListener('visibilitychange', poll);
   const ticker = setInterval(() => done ? clearInterval(ticker) : updateTimer(), 1000);
-  const interval = setInterval(() => done ? clearInterval(interval) : check(), 8000);
+  const interval = setInterval(() => {
+    if (done) clearInterval(interval);
+    else if (Date.now() - lastCheck >= (current?.status === 'expired' ? 10_000 : 4000)) poll();
+  }, 1000);
 } else {
   $('amount').textContent = 'Invalid payment link';
   $('amount-label').hidden = true;

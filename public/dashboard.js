@@ -6,7 +6,7 @@ const time = new Intl.DateTimeFormat('en-IN', {
   dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata'
 });
 const statusLabels = {
-  pending: 'Pending', detected: 'Detected', succeeded: 'Successful', expired: 'Expired', failed: 'Failed'
+  pending: 'Awaiting payment', succeeded: 'Successful', expired: 'Expired', failed: 'Failed'
 };
 const state = { page: 1, pages: 1, enabled: false, signedIn: false, refresh: 0 };
 let toastTimer;
@@ -64,7 +64,6 @@ function renderOrders(result) {
   $('order-count').hidden = Boolean($('filters').elements.search.value.trim());
   $('collected').textContent = currency.format(collectedAmount);
   $('pending-count').textContent = counts.pending;
-  $('detected-count').textContent = counts.detected;
   $('success-count').textContent = counts.succeeded;
   $('observer-id').textContent = result.deviceId || 'Set ANDROID_DEVICE_ID in Vercel';
   $('page-summary').textContent = 'Page ' + page + ' of ' + pages;
@@ -169,7 +168,7 @@ function orderRow(order) {
   row.insertCell().textContent = order.source === 'dashboard' ? 'Dashboard' : 'API';
   row.insertCell().textContent = time.format(order.createdAt);
   const actions = row.insertCell();
-  if (state.enabled && order.status === 'pending') {
+  if (state.enabled && order.status === 'pending' && order.canClose) {
     actions.append(button('Link', async () => {
       try { showLink(await request('dashboard-link', { data: { id: order.id } })); }
       catch (error) { toast(error.message); }
@@ -193,7 +192,7 @@ function orderRow(order) {
       openModal('Verify payment', 'verify-form');
     }));
   }
-  if (state.enabled && ['pending', 'expired'].includes(order.status)) {
+  if (state.enabled && order.canClose) {
     actions.append(button('Mark failed', () => {
       selected = order;
       $('fail-context').textContent = 'Mark ' + order.reference + ' as failed?';
@@ -434,5 +433,12 @@ $('api-example').textContent = [
   '  -d \'{"reference":"A-1234","amount":"550.00","currency":"INR","customer":{"name":"Test Customer","mobile":"+919876543210","email":"customer@example.com"}}\''
 ].join('\n');
 $('copy-example').addEventListener('click', () => copy($('api-example').textContent));
+$('verify-api-example').textContent = [
+  "curl -X POST '" + location.origin + "/api/gateway?action=verify' \\",
+  '  -H "Authorization: Bearer $GATEWAY_API_KEY" \\',
+  "  -H 'Content-Type: application/json' \\",
+  '  -d \'{"id":"GWP00000000000101","reference":"A-1234","payableAmount":"550.30","currency":"INR"}\''
+].join('\n');
+$('copy-verify-example').addEventListener('click', () => copy($('verify-api-example').textContent));
 void refresh();
 setInterval(() => { if (state.signedIn && !document.hidden) void refresh(); }, 12_000);

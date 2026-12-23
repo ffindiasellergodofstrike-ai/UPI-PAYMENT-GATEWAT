@@ -41,7 +41,7 @@ export async function retryEvents(store, settings, now = Date.now(), fetcher = f
   if (!settings.webhookUrl) return;
   const events = await store.outbox();
   const due = Object.entries(events || {}).filter(([, e]) =>
-    !e.deliveredAt && !e.failedAt && e.nextAt <= now && !(e.leaseUntil > now)
+    e.body.type === 'payment.succeeded' && !e.deliveredAt && !e.failedAt && e.nextAt <= now && !(e.leaseUntil > now)
   ).sort(([, a], [, b]) => a.nextAt - b.nextAt).slice(0, 12);
   await Promise.allSettled(due.map(([id]) => sendEvent(store, settings, id, now, fetcher)));
 }

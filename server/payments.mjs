@@ -28,7 +28,7 @@ function matchUntil(order) {
 function reservationEnd(order) {
   // Allocation and alert matching close the same window when an amount is released.
   const expiry = matchUntil(order);
-  return order.status === 'succeeded' && order.succeededAt != null
+  return order.status === 'succeeded' && order.succeededAt != null && order.verification !== 'gmail_notification'
     ? Math.min(expiry, order.succeededAt)
     : expiry;
 }
@@ -45,12 +45,13 @@ function usedBefore(state, order) {
 
 export function view(order, now = Date.now()) {
   const { id, reference, requestedPaise, payablePaise, createdAt, expiresAt, verification } = order;
+  const status = order.status === 'detected' ? 'pending' : order.status;
   return {
     id, reference, requestedAmount: money(requestedPaise), payableAmount: money(payablePaise),
     ...(order.gatewayReference && { gatewayReference: order.gatewayReference }),
     currency: 'INR', createdAt, expiresAt, matchUntil: matchUntil(order),
-    verification: verification ?? null, succeededAt: order.succeededAt ?? null,
-    status: order.status === 'pending' && now >= expiresAt ? 'expired' : order.status
+    verification: status === 'succeeded' ? verification ?? null : null, succeededAt: order.succeededAt ?? null,
+    status: status === 'pending' && now >= expiresAt ? 'expired' : status
   };
 }
 
@@ -195,10 +196,9 @@ export function paymentStore(settings, db = { get, transaction }) {
         }
         if (state.references[key] && state.references[key].id !== id) throw problem(409, 'Transaction reference already matched');
         if (order.observedReference && order.observedReference !== reference) throw problem(409, 'Reference differs from the observed transfer');
-        const alreadySucceeded = order.status === 'succeeded';
         state.references[key] = { id, at: now };
         order.confirmedReference = reference;
-        advance(state, order, 'succeeded', 'dashboard_verified', now, settings, !alreadySucceeded);
+        if (order.status !== 'succeeded') complete(state, order, 'dashboard_verified', now, settings);
         return state;
       });
       return result.value.orders[id];
@@ -215,7 +215,7 @@ export function paymentStore(settings, db = { get, transaction }) {
             order.matchUntil !== undefined || !evidence || usedBefore(state, order)) {
           throw problem(409, 'No unambiguous Android match is available for this order');
         }
-        advance(state, order, 'succeeded', 'android_notification', now, settings);
+        complete(state, order, 'android_notification', now, settings);
         return state;
       });
       return result.value.orders[id];
@@ -286,6 +286,18 @@ function applyAlert(state, alert, settings, now) {
   if (alert.source === 'gmail' && !alert.orderId && !alert.gatewayReference && alert.postTimeOnly && usedBefore(state, order)) {
     return { result: 'ambiguous', reason: 'reused_amount', orderId: order.id };
   }
+  if (alert.source === 'android' && order.status !== 'succeeded' && alert.postTimeOnly && !alert.orderId && !alert.gatewayReference &&
+      Object.values(state.orders).some(previous => previous.account === order.account && previous.payablePaise === alert.amountPaise &&
+        previous.createdAt < order.createdAt && previous.verification === 'gmail_notification' && previous.succeededAt >= now - DAY)) {
+    return { result: 'unmatched', reason: 'payment_time_required_after_email_confirmation', orderId: order.id };
+  }
+  const androidConfirmed = alert.source === 'android' && settings.autoConfirm;
+  const gmailConfirmed = alert.source === 'gmail' && settings.gmailAutoConfirm && (alert.orderId || alert.gatewayReference) && alert.reference;
+  if (!androidConfirmed && !gmailConfirmed) {
+    if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
+    return { result: 'unmatched', reason: alert.source === 'gmail' && settings.gmailAutoConfirm
+      ? 'gateway_reference_required' : 'auto_confirmation_disabled', orderId: order.id };
+  }
   if (alert.reference) {
     state.references[referenceKey] = { id: order.id, at: now };
     order.observedReference = alert.reference;
@@ -293,16 +305,9 @@ function applyAlert(state, alert, settings, now) {
   order.sources = { ...order.sources, [alert.source]: true };
   if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
   order.alertTimeSource = alert.postTimeOnly ? 'notification_time' : 'payment_time';
-  const androidConfirmed = alert.source === 'android' && settings.autoConfirm;
-  const gmailConfirmed = alert.source === 'gmail' && settings.gmailAutoConfirm && (alert.orderId || alert.gatewayReference) && alert.reference;
-  if (androidConfirmed || gmailConfirmed) {
-    if (gmailConfirmed) order.confirmedReference = alert.reference;
-    const eventId = advance(state, order, 'succeeded', alert.source + '_notification', now, settings);
-    return { result: 'succeeded', orderId: order.id, eventId };
-  }
-  if (order.status === 'detected') return { result: 'detected', orderId: order.id };
-  const eventId = advance(state, order, 'detected', alert.source + '_notification', now, settings);
-  return { result: 'detected', orderId: order.id, eventId };
+  if (gmailConfirmed) order.confirmedReference = alert.reference;
+  const eventId = complete(state, order, alert.source + '_notification', now, settings);
+  return { result: 'succeeded', orderId: order.id, eventId };
 }
 
 function applyPaytmReceipt(state, alert, settings, now, start, end) {
@@ -339,18 +344,18 @@ function applyPaytmReceipt(state, alert, settings, now, start, end) {
   state.references[receiptKey] = { id: order.id, at: now };
   order.sources = { ...order.sources, gmail: true };
   order.alertTimeSource = 'payment_time';
-  const eventId = advance(state, order, 'succeeded', 'gmail_notification', now, settings);
+  const eventId = complete(state, order, 'gmail_notification', now, settings);
   return { result: 'succeeded', orderId: order.id, eventId };
 }
 
-function advance(state, order, status, verification, now, settings, emit = true) {
-  if (status === 'succeeded' && order.status !== 'succeeded') order.succeededAt = now;
-  order.status = status;
+function complete(state, order, verification, now, settings) {
+  order.succeededAt = now;
+  order.status = 'succeeded';
   order.verification = verification;
   delete order.reviewReason;
   // The existing merchant webhook must never receive a different shop's orders.
-  if (!emit || !settings.webhookUrl || order.source === 'garena-shop') return null;
-  const type = 'payment.' + status;
+  if (!settings.webhookUrl || order.source === 'garena-shop') return null;
+  const type = 'payment.succeeded';
   const id = digest(order.id + ':' + type);
   state.outbox[id] = {
     createdAt: now, attempts: 0, nextAt: now,

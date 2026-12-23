@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#101728">
+  <meta name="theme-color" content="#0b2625">
   <title>UPI Gateway · Merchant dashboard</title>
   <link rel="stylesheet" href="/dashboard.css">
   <script src="/dashboard.js" type="module"></script>
@@ -12,8 +12,8 @@
   <section class="login" id="login" hidden>
     <div class="login-intro">
       <div class="brand"><span class="brand-mark"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13M4 12l7-7"/></svg></span> UPI Gateway</div>
-      <h1>Manage your UPI<br>payments.</h1>
-      <p>Create payment links, review incoming orders, and connect your storefront from one workspace.</p>
+      <h1>UPI payments for your storefront.</h1>
+      <p>Create payment links and follow each order from checkout to confirmation.</p>
     </div>
     <div class="login-main">
       <form id="login-form" class="login-form">
@@ -43,7 +43,7 @@
       <div class="content">
         <section id="orders-page">
           <div class="page-heading">
-            <div><h1>Payments</h1><p>Create links, track incoming UPI payments, and review verification.</p></div>
+            <div><h1>UPI payments</h1><p>Manage orders and create payment links.</p></div>
             <div class="heading-actions">
               <button type="button" id="export" class="secondary"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg> <span>Export<span class="wide"> data</span></span></button>
               <button type="button" id="new-link" class="primary" disabled><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg> New payment link</button>
@@ -52,8 +52,7 @@
           <p id="notice" class="notice" role="status" hidden></p>
           <div class="metrics" aria-label="Order totals">
             <article class="total"><p><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14M5 10h14M7 5h3a5 5 0 0 1 0 10H6l8 7"/></svg>Total collected</p><strong id="collected">—</strong><small>All successful payments</small></article>
-            <article class="pending"><p><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2"/></svg>Pending</p><strong id="pending-count">—</strong><small>Awaiting payment</small></article>
-            <article class="detected"><p><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V4h5m8 0h5v5m0 6v5h-5M8 20H3v-5m0-3h18"/></svg>Detected</p><strong id="detected-count">—</strong><small>Awaiting verification</small></article>
+            <article class="pending"><p><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2"/></svg>Awaiting payment</p><strong id="pending-count">—</strong><small>Open orders</small></article>
             <article class="successful"><p><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM8 12l3 3 5-6"/></svg>Successful</p><strong id="success-count">—</strong><small>Payment confirmed</small></article>
           </div>
           <section class="panel" aria-labelledby="order-heading">
@@ -64,7 +63,7 @@
             <form id="filters" class="filters">
               <input name="search" type="search" maxlength="100" placeholder="Order, customer or UTR" aria-label="Search orders">
               <select name="status" aria-label="Filter by status">
-                <option value="all">All statuses</option><option value="pending">Pending</option><option value="detected">Detected</option>
+                <option value="all">All statuses</option><option value="pending">Awaiting payment</option>
                 <option value="succeeded">Successful</option><option value="expired">Expired</option><option value="failed">Failed</option>
               </select>
               <button type="submit" class="secondary">Search</button>
@@ -90,14 +89,16 @@
               <h2>Check status and webhooks</h2>
               <p>Use <code>POST /api/gateway?action=verify</code> with the same bearer key, the order UUID or displayed GWP ID, storefront reference, exact payable amount, and currency. Fulfil when <code>verified</code> is true.</p>
               <p>For status polling, use <code>GET /api/gateway?action=status&amp;id=&lt;id&gt;</code>.</p>
-              <p>For push updates, configure <code>MERCHANT_WEBHOOK_URL</code> and verify signed <code>payment.detected</code> and <code>payment.succeeded</code> events on your server.</p>
+              <p>Poll status from your server every 5 seconds while the customer is paying. Configure <code>MERCHANT_WEBHOOK_URL</code> for signed <code>payment.succeeded</code> events as soon as a payment is confirmed.</p>
+              <pre id="verify-api-example"></pre>
+              <button type="button" id="copy-verify-example" class="secondary">Copy verification example</button>
               <a class="secondary" href="https://github.com/ffindiasellergodofstrike-ai/UPI-PAYMENT-GATEWAT/blob/main/docs/API.md">Integration guide ↗</a>
             </article>
           </div>
         </section>
 
         <section id="gmail-page" hidden>
-          <div class="page-heading"><div><h1>Email verification</h1><p>Review credit alerts received by the merchant mailbox.</p></div></div>
+          <div class="page-heading"><div><h1>Email verification</h1><p>Paytm receipts can confirm orders when the Android notification is delayed.</p></div></div>
           <div class="metrics email-metrics" aria-label="Email configuration">
             <article><p>Gmail connection</p><strong id="gmail-connection">—</strong></article>
             <article><p>Push settings</p><strong id="gmail-push">—</strong></article>

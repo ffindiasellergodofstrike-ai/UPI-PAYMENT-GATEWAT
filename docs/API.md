@@ -93,7 +93,6 @@ Returns the payment fields from create, plus `customer`, excluding `qr`, `upiUri
 |---|---|
 | `pending` | Payment reservation is active, awaiting a matching payment |
 | `expired` | Unpaid checkout has passed its QR expiry. A delayed eligible alert can still update the order. |
-| `detected` | Credit evidence was matched and needs further confirmation |
 | `succeeded` | Notification matching or a merchant check confirmed the order |
 | `failed` | Merchant closed an unpaid order |
 
@@ -110,11 +109,11 @@ curl 'https://upigateway-eta.vercel.app/api/gateway?action=verify' \
   -d '{"id":"8bff2711-1c81-4fcb-9e46-e21f1f56aa10","reference":"A-1234","payableAmount":"550.30","currency":"INR"}'
 ```
 
-Returns public payment fields and `verified`, which is true only for `succeeded`. An unknown order or an order owned by another integration returns `404`. A mismatched reference or payable amount returns `409`. Pending, detected and expired payments can be checked again. Keep the bearer key on your server and fulfil once per gateway order ID.
+Returns public payment fields and `verified`, which is true only for `succeeded`. An unknown order or an order owned by another integration returns `404`. A mismatched reference or payable amount returns `409`. Poll every five seconds while the customer is paying. Continue checking expired orders when the customer already paid and confirmation is outstanding. Keep the bearer key on your server and fulfil once per gateway order ID.
 
 ## Close an unpaid QR
 
-`POST /api/gateway?action=fail` closes one active pending QR before a storefront starts a replacement order. It requires the same `GATEWAY_API_KEY` bearer credential used for create and status, with JSON `{"id":"<gateway-order-id>"}`. The storefront must first check the current status. The endpoint refuses orders that are already detected or successful.
+`POST /api/gateway?action=fail` closes one active pending QR before a storefront starts a replacement order. It requires the same `GATEWAY_API_KEY` bearer credential used for create and status, with JSON `{"id":"<gateway-order-id>"}`. The storefront must first check the current status. The endpoint refuses confirmed orders and historical orders awaiting verification.
 
 Closing removes the QR from gateway checkout responses. A customer must not be instructed to pay a closed QR, including any saved image, because a transfer to it can require manual investigation.
 
@@ -124,7 +123,7 @@ Closing removes the QR from gateway checkout responses. A customer must not be i
 
 ## Signed webhooks
 
-Set `MERCHANT_WEBHOOK_URL` and `MERCHANT_WEBHOOK_SECRET` in the gateway. The gateway sends a JSON POST containing `id` (event ID), `type`, `createdAt` and `payment`. The event types are `payment.detected` and `payment.succeeded`. The `payment` object contains order ID, reference, status, amounts, validation source and timestamps. Customer contact data is available through the authenticated status call.
+Set `MERCHANT_WEBHOOK_URL` and `MERCHANT_WEBHOOK_SECRET` in the gateway. The gateway sends a JSON POST containing `id` (event ID), `type`, `createdAt` and `payment`. The event type is `payment.succeeded`. The `payment` object contains order ID, reference, status, amounts, validation source and timestamps. Customer contact data is available through the authenticated status call.
 
 Headers include `X-Gateway-Timestamp` (Unix seconds), `X-Gateway-Event-Id` and `X-Gateway-Signature`. The signature is `sha256=<hex>`, computed with HMAC-SHA256 over the timestamp, a dot and the exact raw request body.
 
@@ -150,7 +149,7 @@ export function verifyGatewayWebhook({ rawBody, timestamp, signature, eventId, s
 }
 ```
 
-Pass the untouched request body as a Buffer. Validate the event type and find the order in your database. Save the signed event ID and order update in one local database transaction before returning HTTP 2xx. Retries reuse the event ID. Events may arrive out of order, so a detected event should never downgrade a successful order. Non-2xx responses are retried by the gateway maintenance route, up to 12 attempts.
+Pass the untouched request body as a Buffer. Validate the event type and find the order in your database. Save the signed event ID and order update in one local database transaction before returning HTTP 2xx. Retries reuse the event ID. Non-2xx responses are retried by the gateway maintenance route, up to 12 attempts.
 
 ## Merchant-only and operations routes
 
@@ -193,7 +192,7 @@ The server stores one private record per order under `upigateway/checkoutV2/orde
 
 The repository's `database.rules.json` includes a `status` index for administrative queries. For example, the Admin SDK can use `ref.orderByChild("status").equalTo("pending")` or `equalTo("succeeded")` on the order collection. Integrate that index into your Firebase project's existing rules if you want these queries to be indexed. Database rules deny direct browser access. Customer information is included only in authenticated merchant responses and excluded from the QR, public checkout and webhook body.
 
-Successful orders and detected orders remain in the database. Scheduled cleanup removes unpaid expired and failed orders after their seven-day retention window.
+Successful orders and historical orders with unresolved verification evidence remain in the database. Scheduled cleanup removes unpaid expired and failed orders after their seven-day retention window.
 
 ## Garena Shop
 

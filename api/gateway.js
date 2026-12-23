@@ -54,7 +54,7 @@ async function getOrder(store, id) {
 
 async function paymentInstructions(order, settings) {
   const result = { ...view(order), checkoutUrl: settings.origin + '/checkout.html#' + order.id + '.' + checkoutToken(order.id) };
-  if (result.status !== 'pending' || order.account !== settings.account) return result;
+  if (order.status !== 'pending' || result.status !== 'pending' || order.account !== settings.account) return result;
   const args = new URLSearchParams({
     pa: settings.vpa, pn: settings.name, am: result.payableAmount, cu: 'INR',
     tn: 'Order ' + (order.gatewayReference ?? order.id), ...(order.gatewayReference && { tr: order.gatewayReference })
@@ -131,9 +131,11 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         return send(200, view(await store.fail(order.id, now), now));
       }
       const deliver = async id => {
-        try { await deps.sendEvent(store, settings, id, now); }
+        if (!id) return;
+        try { await deps.sendEvent(store, settings, id, Date.now()); }
         catch { console.error('Webhook attempt interrupted; retained for retry'); }
       };
+      const scanGmail = () => deps.pollGmail(store, now, undefined, ids => Promise.all(ids.map(deliver)));
 
       if (action === 'dashboard-recheck') {
         const { id } = await getOrder(store, payload(req).id);
@@ -145,11 +147,10 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         requireBearer(req, 'CRON_SECRET');
         if (!enabled) return send(200, { maintenance: 'skipped while payments are disabled' });
         const results = await Promise.allSettled([
-          deps.pollGmail(store, now), deps.retryEvents(store, settings, now),
+          scanGmail(), deps.retryEvents(store, settings, now),
           process.env.GMAIL_PUBSUB_TOPIC ? (deps.watchGmail ?? watchGmail)() : { enabled: false }
         ]);
         const [gmail, webhooks, watch] = results;
-        if (gmail.status === 'fulfilled' && gmail.value.observed) await deps.retryEvents(store, settings, now);
         await store.maintain(now);
         return send(results.some(result => result.status === 'rejected') ? 502 : 200, {
           gmail: gmail.status === 'fulfilled' ? gmail.value : 'poll failed', webhooks: webhooks.status,
@@ -158,8 +159,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       }
       if (action === 'gmail-push') {
         await (deps.requireGmailPush ?? requireGmailPush)(req, payload(req));
-        await deps.pollGmail(store, now);
-        await deps.retryEvents(store, settings, now);
+        await scanGmail();
         return send(200, { received: true });
       }
       if (action === 'verify') {

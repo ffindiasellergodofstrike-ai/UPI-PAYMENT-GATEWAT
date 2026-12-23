@@ -251,9 +251,31 @@ test('An exact Paytm Order ID resolves an overlapping minute even when email arr
   assert.equal(Object.values(await store.outbox()).length, 1);
 });
 
+test('An email-confirmed payment cannot be credited again by a delayed Android alert after amount reuse', async () => {
+  const db = memoryDatabase();
+  const store = paymentStore({ ...config, autoConfirm: true, gmailAutoConfirm: true }, db);
+  const reserveExact = (id, at, gatewayNumber) => db.transaction('checkoutV2', state => reserve(state, {
+    key: id, id, reference: id, amount: 107, start: 0, now: at, fingerprint: id, account: config.account, gatewayNumber
+  }).state);
+  await reserveExact('first', paytmReceiptAt, 1);
+  const first = await store.get('first');
+  const email = gmailAlert(paytmReceipt({ paytmId: first.gatewayReference }), [paytmSender], 'GARENA STORE');
+  assert.equal((await store.observe(email, paytmReceiptAt + 30_000)).result, 'succeeded');
+  await reserveExact('too-soon', paytmReceiptAt + 60_000, 2);
+  assert.notEqual((await store.get('too-soon')).payablePaise, first.payablePaise);
+  await reserveExact('second', paytmReceiptAt + 300_000, 3);
+  const second = await store.get('second');
+  const postedAt = paytmReceiptAt + 310_000;
+  const lateAndroid = paidAlert(second, { occurredAt: postedAt, eventId: 'delayed-credit', postTimeOnly: true });
+  assert.equal((await store.observe(lateAndroid, postedAt)).reason, 'payment_time_required_after_email_confirmation');
+  assert.equal((await store.get('second')).status, 'pending');
+  assert.equal((await store.observe({ ...lateAndroid, eventId: 'new-credit', gatewayReference: second.gatewayReference }, postedAt)).result, 'succeeded');
+  assert.deepEqual(Object.values(await store.outbox()).map(event => event.body.payment.id), ['first', 'second']);
+});
+
 
 test('Gmail API scan uses OAuth, records matching evidence and skips known message IDs', async () => {
-  const store = paymentStore(config, memoryDatabase());
+  const store = paymentStore({ ...config, gmailAutoConfirm: true }, memoryDatabase());
   const { order } = await store.create(orderInput('gmail-order'));
   const sender = 'mail@payments.example';
   const env = { GMAIL_CLIENT_ID: 'test-id', GMAIL_CLIENT_SECRET: 'test-secret',
@@ -275,7 +297,7 @@ test('Gmail API scan uses OAuth, records matching evidence and skips known messa
     }
     assert.match(url.pathname, /\/m1$/);
     reads++;
-    const text = '₹' + view(order, now).payableAmount + ' credited. UTR: 123456789012';
+    const text = '₹' + view(order, now).payableAmount + ' credited. UTR: 123456789012. Order ' + order.gatewayReference;
     return { ok: true, json: async () => ({
       id: 'm1', internalDate: String(now),
       payload: { mimeType: 'text/plain', body: { data: Buffer.from(text).toString('base64url') },
@@ -306,18 +328,18 @@ test('verification and webhook state are atomic, duplicate events and reused UTR
   const android = paidAlert(a);
   const [first, duplicate] = await Promise.all([store.observe(android, now), store.observe(android, now)]);
   assert.deepEqual(first, duplicate);
-  assert.equal(first.result, 'detected');
-  assert.equal(Object.keys(await store.outbox()).length, 1);
+  assert.equal(first.result, 'unmatched');
+  assert.equal(Object.keys(await store.outbox()).length, 0);
 
   const reference = '123456789012';
   const gmail = paidAlert(a, { source: 'gmail', eventId: 'mail-1', reference });
-  await store.observe(gmail, now);
-  assert.equal((await store.get(a.id)).observedReference, reference);
+  assert.equal((await store.observe(gmail, now)).result, 'unmatched');
+  assert.equal((await store.get(a.id)).observedReference, undefined);
+  assert.equal((await store.confirm(a.id, reference, now)).verification, 'dashboard_verified');
   assert.equal((await store.observe({ ...gmail, amountPaise: b.payablePaise, eventId: 'mail-2' }, now)).result, 'conflict');
   assert.equal((await store.observe(paidAlert(b, { eventId: 'old', occurredAt: now - 300_000 }), now)).result, 'unmatched');
-  assert.equal((await store.confirm(a.id, reference, now)).verification, 'dashboard_verified');
   await assert.rejects(store.confirm(b.id, reference, now), { status: 409 });
-  assert.equal(Object.keys(await store.outbox()).length, 2);
+  assert.equal(Object.keys(await store.outbox()).length, 1);
 });
 
 test('a queued Android notification can verify an in-window payment without a UTR', async () => {
@@ -450,7 +472,7 @@ test('legacy Android detection can be rechecked without a UTR only with recorded
 });
 
 test('signed webhook is leased, retries keep same event ID and successful deliveries stop retrying', async () => {
-  const store = paymentStore(config, memoryDatabase());
+  const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
   const { order } = await store.create(orderInput('order'));
   const { eventId } = await store.observe(paidAlert(order), now);
   let calls = 0;
@@ -461,7 +483,7 @@ test('signed webhook is leased, retries keep same event ID and successful delive
     assert.equal(headers['x-gateway-event-id'], eventId);
     assert.equal(headers['x-gateway-signature'],
       'sha256=' + mac(process.env.MERCHANT_WEBHOOK_SECRET, headers['x-gateway-timestamp'] + '.' + body));
-    assert.equal(JSON.parse(body).type, 'payment.detected');
+    assert.equal(JSON.parse(body).type, 'payment.succeeded');
     return { ok: ++calls === 2 };
   };
   await Promise.all([sendEvent(store, config, eventId, now, fetcher), sendEvent(store, config, eventId, now, fetcher)]);
@@ -540,8 +562,8 @@ test('authenticated Gmail push confirms an exact referenced credit and the merch
   const handler = gateway({
     paymentStore: () => store, dbConfigured: () => true, readSettings: () => settings,
     requireGmailPush: (req, data) => requireGmailPush(req, data, verifier),
-    pollGmail: (store, now) => pollGmail(store, now, fetcher),
-    retryEvents: (store, settings, now) => retryEvents(store, settings, now, async (_url, { body }) => {
+    pollGmail: (store, now, _, onVerified) => pollGmail(store, now, fetcher, onVerified),
+    sendEvent: (store, settings, id, now) => sendEvent(store, settings, id, now, async (_url, { body }) => {
       sent.push(JSON.parse(body));
       return { ok: true };
     })
@@ -570,15 +592,17 @@ test('an email without a checkout reference cannot automatically confirm a payme
   const store = paymentStore({ ...config, gmailAutoConfirm: true }, memoryDatabase());
   const { order } = await store.create(orderInput('gmail-review'));
   const evidence = paidAlert(order, { source: 'gmail', reference: '123412341234', orderId: null });
-  assert.equal((await store.observe(evidence, now)).result, 'detected');
-  assert.equal((await store.get(order.id)).status, 'detected');
+  assert.equal((await store.observe(evidence, now)).result, 'unmatched');
+  assert.equal((await store.get(order.id)).status, 'pending');
+  assert.deepEqual(await store.outbox(), {});
 });
 
 test('storefront creates QR, polls, opens checkout and receives signed Android observation', async () => {
-  const store = paymentStore(config, memoryDatabase());
+  const settings = { ...config, autoConfirm: true };
+  const store = paymentStore(settings, memoryDatabase());
   const sent = [];
   const handler = gateway({
-    paymentStore: () => store, dbConfigured: () => true, readSettings: () => config,
+    paymentStore: () => store, dbConfigured: () => true, readSettings: () => settings,
     sendEvent: async (_s, _c, eventId) => sent.push(eventId)
   });
   const headers = { authorization: 'Bearer ' + key, 'idempotency-key': 'merchant-55' };
@@ -609,9 +633,9 @@ test('storefront creates QR, polls, opens checkout and receives signed Android o
   };
   assert.equal((await request(handler, 'android', 'POST', { body })).status, 401);
   const result = await request(handler, 'android', 'POST', { body, headers: auth });
-  assert.equal(result.json.result, 'detected');
-  assert.equal(sent[0], digest(id + ':payment.detected'));
-  assert.equal((await request(handler, 'status', 'GET', { headers, id })).json.status, 'detected');
+  assert.equal(result.json.result, 'succeeded');
+  assert.equal(sent[0], digest(id + ':payment.succeeded'));
+  assert.equal((await request(handler, 'status', 'GET', { headers, id })).json.status, 'succeeded');
 });
 
 test('storefront can close an unpaid QR before replacing it', async () => {
@@ -673,8 +697,9 @@ test('merchant dashboard uses a private session, creates a QR, and verifies a ma
   assert.match(logout.headers['set-cookie'], /Max-Age=0/);
 });
 
-test('maintenance deletes expired and failed unpaid orders after retention and always keeps successful or detected records', async () => {
-  const store = paymentStore(config, memoryDatabase());
+test('maintenance deletes old unpaid orders and keeps historical evidence without exposing a detected status', async () => {
+  const db = memoryDatabase();
+  const store = paymentStore(config, db);
   const oldTime = now - 12 * 86_400_000;
   const expired = (await store.create(orderInput('expired', oldTime))).order;
   const failed = (await store.create(orderInput('failed', oldTime))).order;
@@ -683,7 +708,7 @@ test('maintenance deletes expired and failed unpaid orders after retention and a
   const pending = (await store.create(orderInput('pending', now))).order;
   await store.fail(failed.id, oldTime + 180_000);
   await store.confirm(succeeded.id, '222222222222', oldTime + 180_000);
-  await store.observe(paidAlert(detected, { occurredAt: oldTime + 180_000 }), oldTime + 180_000);
+  await db.transaction('checkoutV2/orders/' + detected.id, order => ({ ...order, status: 'detected', verification: 'android_notification' }));
   const late = now + 90 * 86_400_000;
   for (const [id, event] of Object.entries(await store.outbox())) {
     await store.event(id, () => ({ ...event, deliveredAt: oldTime + 180_000 }));
@@ -695,6 +720,7 @@ test('maintenance deletes expired and failed unpaid orders after retention and a
   await store.maintain(late);
   assert.equal((await store.get(succeeded.id)).status, 'succeeded');
   assert.equal((await store.get(detected.id)).status, 'detected');
+  assert.equal(view(await store.get(detected.id), late).status, 'expired');
 });
 
 test('checkout hides the QR at five minutes and confirms a delayed signed alert from within the window', async t => {

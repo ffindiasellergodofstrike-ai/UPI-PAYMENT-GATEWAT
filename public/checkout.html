@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#15263e">
+  <meta name="theme-color" content="#0b2625">
   <title>UPI checkout</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/checkout.js" defer></script>
@@ -11,7 +11,7 @@
 <body>
   <main class="checkout">
     <aside class="summary" aria-labelledby="amount">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">↗</span> UPI Gateway</div>
+      <div class="brand"><span class="brand-mark" aria-hidden="true">↗</span><span>UPI Gateway<small>Merchant checkout</small></span></div>
       <div class="order">
         <p class="label" id="amount-label">Amount payable</p>
         <h1 id="amount">Loading…</h1>
@@ -30,8 +30,10 @@
         <p id="status" role="status">Checking order details…</p>
       </div>
       <div id="payment" class="payment-method" hidden>
-        <div class="qr-wrap"><img id="qr" width="240" height="240" alt="Scan this payment QR with your UPI app"></div>
-        <p id="qr-timer" class="timer"></p>
+        <div class="scan-card">
+          <div class="qr-wrap"><img id="qr" width="240" height="240" alt="Scan this payment QR with your UPI app"></div>
+          <p id="qr-timer" class="timer"></p>
+        </div>
         <a class="paylink" id="intent">Open UPI app <span aria-hidden="true">↗</span></a>
       </div>
       <button id="check" type="button" hidden>Check payment status</button>

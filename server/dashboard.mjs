@@ -41,7 +41,7 @@ export function requireSession(req, now = Date.now()) {
 }
 
 export function matchingOrders(orders, query, now) {
-  const validStatuses = ['all', 'pending', 'detected', 'succeeded', 'expired', 'failed'];
+  const validStatuses = ['all', 'pending', 'succeeded', 'expired', 'failed'];
   const status = query.status ?? 'all';
   const page = Number(query.page ?? 1);
   const search = query.search ?? '';
@@ -54,6 +54,7 @@ export function matchingOrders(orders, query, now) {
     ...merchantView(order, now), source: order.source ?? 'api',
     utr: order.confirmedReference ?? order.observedReference ?? null,
     reviewReason: order.reviewReason ?? null,
+    canClose: order.status === 'pending',
     legacyAndroidMatch: order.status === 'detected' && order.matchUntil === undefined &&
       order.verification === 'android_notification'
   })).sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));

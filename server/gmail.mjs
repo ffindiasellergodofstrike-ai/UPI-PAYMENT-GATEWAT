@@ -65,7 +65,7 @@ export async function requireGmailPush(req, data, verifier = google) {
       !/^\d+$/.test(notification.historyId ?? '')) throw problem(400, 'Invalid Gmail push mailbox or history ID');
 }
 
-export async function pollGmail(store, now = Date.now(), fetcher = fetch) {
+export async function pollGmail(store, now = Date.now(), fetcher = fetch, onVerified) {
   if (!process.env.GMAIL_REFRESH_TOKEN) return { enabled: false };
   const senders = (process.env.GMAIL_ALERT_SENDERS || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
   if (!senders.length || senders.some(s => !/^[\w.+-]+@[\w.-]+$/.test(s))) throw new Error('Gmail settings incomplete');
@@ -73,8 +73,7 @@ export async function pollGmail(store, now = Date.now(), fetcher = fetch) {
   const merchant = process.env.GMAIL_PAYTM_MERCHANT_NAME || process.env.PAYTM_PAYEE_NAME;
   const deadline = Date.now() + 23_000;
   const headers = await gmailHeaders(fetcher);
-  const state = await store.snapshot();
-  const known = state?.alerts || {};
+  const known = await store.alerts() || {};
   const after = Math.floor((now - 86_400_000) / 1000);
   let pageToken;
   let observed = 0;
@@ -98,6 +97,8 @@ export async function pollGmail(store, now = Date.now(), fetcher = fetch) {
       })), now);
       fetched += full.length;
       observed += results.filter(outcome => outcome.orderId).length;
+      const eventIds = results.filter(outcome => outcome.result === 'succeeded' && outcome.eventId).map(outcome => outcome.eventId);
+      if (eventIds.length && onVerified) await onVerified([...new Set(eventIds)]);
     }
     pageToken = listing.nextPageToken;
     if (!pageToken) break;
