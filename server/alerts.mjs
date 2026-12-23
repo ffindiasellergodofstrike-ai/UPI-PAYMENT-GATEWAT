@@ -1,3 +1,4 @@
+import { convert } from 'html-to-text';
 import { amountPaise } from './payments.mjs';
 
 const PAYTM = 'com.paytm.business';
@@ -5,6 +6,9 @@ const MONTHS = 'jan feb mar apr may jun jul aug sep oct nov dec'.split(' ');
 const ignored = /\b(?:refund(?:ed)?|reversal|reversed|settlement|settled|payout|debited|withdrawn|you paid|failed|declined|pending|request(?:ed)?)\b/i;
 const amountPattern = '(?:₹\\s*|INR\\s*|Rs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)(?![0-9.])';
 const referencePattern = /\b(?:UTR|RRN|UPI\s*(?:ref(?:erence)?|transaction\s*id))\s*(?:no\.?\s*)?[:#-]?\s*(\d{12})\b/i;
+const receiptDate = '([a-z]{3})\\s+(\\d{1,2}),\\s+(\\d{4}),\\s+(\\d{1,2}):(\\d{2})\\s*(AM|PM)';
+const receiptSubject = new RegExp('^Rs\\.\\s*([\\d,]+\\.\\d{2})\\s+paid at\\s+' + receiptDate + '$', 'i');
+const receiptRecipient = new RegExp('^In Account of[ \\t]*\\n([^\\n]+)\\n+' + receiptDate + '\\s*\\n+Order ID:[ \\t]*(MOB[a-z0-9]{10,40})[ \\t]*$', 'im');
 function parseAmount(text, hindiCredit = false) {
   if (!text || ignored.test(text) || (!hindiCredit && !/\b(?:received|credited)\b/i.test(text))) return null;
   try {
@@ -87,12 +91,55 @@ function googleDmarcPass(value, domain) {
   return pass?.[1].toLowerCase() === domain;
 }
 
-function plainText(part) {
-  if (part.mimeType === 'text/plain' && part.body?.data) return Buffer.from(part.body.data, 'base64url').toString('utf8').slice(0, 16_000);
-  return (part.parts || []).map(plainText).filter(Boolean).join('\n').slice(0, 16_000);
+function messageText(part, type = 'text/plain') {
+  if (part.mimeType === type && part.body?.data) {
+    return Buffer.from(part.body.data.slice(0, 128_000), 'base64url').toString('utf8').slice(0, 90_000);
+  }
+  if (/^multipart\//i.test(part.mimeType ?? '')) {
+    return (part.parts || []).map(child => messageText(child, type)).filter(Boolean).join('\n').slice(0, 90_000);
+  }
+  return '';
 }
 
-export function gmailAlert(message, allowedSenders) {
+function receiptTime([month, day, year, hour, minute, period]) {
+  const index = MONTHS.indexOf(month.toLowerCase());
+  if (index < 0 || +year < 2000 || +day < 1 || +hour < 1 || +hour > 12 || +minute > 59) return null;
+  const local = Date.UTC(+year, index, +day, +hour % 12 + (period.toUpperCase() === 'PM' ? 12 : 0), +minute);
+  return new Date(local).getUTCMonth() === index ? local - 330 * 60_000 : null;
+}
+
+function paytmEmailReceipt(message, subject, plain, receivedAt, merchant) {
+  if (!merchant?.trim()) return null;
+  const html = plain ? '' : messageText(message.payload, 'text/html');
+  const raw = plain || convert(html, {
+    wordwrap: false,
+    selectors: [
+      { selector: 'a', options: { ignoreHref: true } },
+      { selector: 'img', format: 'skip' },
+      { selector: 'td', format: 'block', options: { leadingLineBreaks: 1, trailingLineBreaks: 1 } }
+    ]
+  });
+  const body = raw.split(/\r?\n/).map(line => line.trim().replace(/[ \u00a0\t]+/g, ' ')).filter(Boolean).join('\n');
+  const credits = [...body.matchAll(/^Payment Received\s+₹\s*([\d,]+(?:\.\d{1,2})?)(?:[ \t]*[✓✔✅])?[ \t]*$/gim)];
+  const recipients = [...body.matchAll(new RegExp(receiptRecipient, 'gim'))];
+  if (credits.length !== 1 || recipients.length !== 1 || !/^From\s+[^\n]*\bUPI\b[^\n]*$/im.test(body)) return null;
+  const [, account, ...receipt] = recipients[0];
+  if (account.toLowerCase() !== merchant.trim().replace(/\s+/g, ' ').toLowerCase()) return null;
+  const occurredAt = receiptTime(subject.slice(2));
+  if (occurredAt === null || receiptTime(receipt) !== occurredAt || receivedAt < occurredAt) return null;
+  try {
+    const amount = amountPaise(subject[1].replaceAll(',', ''));
+    if (amount !== amountPaise(credits[0][1].replaceAll(',', ''))) return null;
+    return {
+      source: 'gmail', eventId: message.id, amountPaise: amount, occurredAt,
+      precisionMs: Math.min(60_000, receivedAt - occurredAt + 1), paytmReceiptId: receipt[6].toLowerCase()
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function gmailAlert(message, allowedSenders, paytmMerchant) {
   const headers = message.payload?.headers ?? [];
   const header = name => headers.find(item => item.name.toLowerCase() === name)?.value ?? '';
   const sender = senderAddress(header('from'));
@@ -100,17 +147,21 @@ export function gmailAlert(message, allowedSenders) {
     /^mx\.google\.com\s*;/i.test(item.value.trim()));
   if (!allowedSenders.includes(sender) || headers.filter(item => item.name.toLowerCase() === 'from').length !== 1 ||
       authentication.length !== 1 || !googleDmarcPass(authentication[0].value, sender.split('@')[1])) return null;
-  const body = plainText(message.payload || {});
-  const text = header('subject') + '\n' + body;
+  const receivedAt = Number(message.internalDate);
+  if (!Number.isSafeInteger(receivedAt) || !/^[\w-]+$/.test(message.id ?? '')) return null;
+  const subject = header('subject').trim();
+  const body = messageText(message.payload || {});
+  const paytmSubject = subject.match(receiptSubject);
+  if (paytmSubject) return paytmEmailReceipt(message, paytmSubject, body, receivedAt, paytmMerchant);
+  const text = subject + '\n' + body.slice(0, 16_000);
   const amount = parseAmount(text);
   const references = new Set([...text.matchAll(new RegExp(referencePattern, 'gi'))]
     .map(match => match[1]));
   const utr = references.size === 1 ? [...references][0] : null;
-  const receivedAt = Number(message.internalDate);
   const explicitTime = paytmTime(text);
   if (explicitTime === false) return null;
   const occurredAt = explicitTime?.at ?? receivedAt;
-  if (!amount || !utr || !Number.isSafeInteger(receivedAt) || occurredAt > receivedAt + 60_000 || !/^[\w-]+$/.test(message.id ?? '')) return null;
+  if (!amount || !utr || occurredAt > receivedAt + 60_000) return null;
   return {
     source: 'gmail', eventId: message.id, amountPaise: amount, reference: utr,
     orderId: checkoutReference(text), occurredAt, precisionMs: explicitTime?.precision ?? 1,

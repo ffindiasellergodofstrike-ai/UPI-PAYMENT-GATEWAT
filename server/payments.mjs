@@ -237,6 +237,9 @@ function applyAlert(state, alert, settings, now) {
   if (!Number.isSafeInteger(start) || start < now - DAY || end > now + 60_000) {
     return { result: 'unmatched', reason: 'outside_24h_or_clock_skew' };
   }
+  if (alert.source === 'gmail' && alert.paytmReceiptId) {
+    return applyPaytmReceipt(state, alert, settings, now, start, end);
+  }
   const candidates = Object.values(state.orders).filter(order =>
     order.account === settings.account && order.payablePaise === alert.amountPaise &&
     start < reservationEnd(order) && end >= order.createdAt && (!alert.orderId || order.id === alert.orderId)
@@ -280,6 +283,36 @@ function applyAlert(state, alert, settings, now) {
   if (order.status === 'detected') return { result: 'detected', orderId: order.id };
   const eventId = advance(state, order, 'detected', alert.source + '_notification', now, settings);
   return { result: 'detected', orderId: order.id, eventId };
+}
+
+function applyPaytmReceipt(state, alert, settings, now, start, end) {
+  if (!settings.gmailAutoConfirm) return { result: 'unmatched', reason: 'gmail_auto_confirm_disabled' };
+  const receiptKey = digest('paytm-receipt:' + alert.paytmReceiptId);
+  const previous = state.references[receiptKey];
+  if (previous) return { result: 'duplicate', orderId: previous.id };
+
+  // Count expired, closed and paid reservations too. The receipt minute must
+  // never be assigned to a second checkout when a payable amount was reused.
+  const candidates = Object.values(state.orders).filter(order =>
+    order.account === settings.account && order.payablePaise === alert.amountPaise &&
+    start < reservationEnd(order) && end >= order.createdAt);
+  if (candidates.length !== 1) return candidates.length
+    ? { result: 'ambiguous', reason: 'multiple_reservations' }
+    : { result: 'unmatched', reason: 'no_matching_reservation' };
+
+  const [order] = candidates;
+  if (order.status === 'failed') return { result: 'unmatched', reason: 'closed_order', orderId: order.id };
+  if (order.status === 'succeeded') {
+    state.references[receiptKey] = { id: order.id, at: now };
+    return { result: 'already_succeeded', orderId: order.id };
+  }
+  if (end >= matchUntil(order)) return { result: 'ambiguous', reason: 'reservation_boundary', orderId: order.id };
+
+  state.references[receiptKey] = { id: order.id, at: now };
+  order.sources = { ...order.sources, gmail: true };
+  order.alertTimeSource = 'payment_time';
+  const eventId = advance(state, order, 'succeeded', 'gmail_notification', now, settings);
+  return { result: 'succeeded', orderId: order.id, eventId };
 }
 
 function advance(state, order, status, verification, now, settings, emit = true) {

@@ -143,6 +143,82 @@ test('Gmail requires Google DMARC pass, allowlisted sender, amount and UTR', () 
   assert.equal(gmailAlert(message, allowed), null);
 });
 
+const paytmReceiptAt = Date.parse('2026-12-22T22:24:00+05:30');
+const paytmSender = 'receipts@paytm.example';
+
+function paytmReceipt({ subjectAmount = '1.07', bodyAmount = '1.07', id = 'mail-paytm-1', html = false,
+  merchant = 'GARENA STORE', source = 'BHIM UPI 9918XX@mbk', receivedAt = paytmReceiptAt + 28_000 } = {}) {
+  const lines = [
+    'Paytm For Business #PaytmKaro', 'Payment Received', '₹ ' + bodyAmount, 'Rupee One only',
+    'It will settle to your bank by 7 am tomorrow. Visit b.paytm.me for details.',
+    'Transaction Count #4', 'From', source, 'In Account of', merchant,
+    'Dec 22, 2026, 10:24 PM', 'Order ID: MOB27ec35f3382253d',
+    'Never Share your Card number, CVV, PIN, OTP, or Passcode.'
+  ];
+  const body = html ? '<html><body><table>' + lines.map(line =>
+    '<tr><td>' + line.replace('₹', '&#8377;') + '</td></tr>').join('') + '</table></body></html>' : lines.join('\r\n');
+  return { id, internalDate: String(receivedAt), payload: {
+    mimeType: html ? 'text/html' : 'text/plain', body: { data: Buffer.from(body).toString('base64url') },
+    headers: [{ name: 'From', value: paytmSender }, { name: 'Subject', value: 'Rs. ' + subjectAmount + ' paid at Dec 22, 2026, 10:24 PM' },
+      { name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=paytm.example' }]
+  } };
+}
+
+test('Paytm plain-text and HTML receipts preserve paise, merchant and IST receipt minute', () => {
+  const parse = message => gmailAlert(message, [paytmSender], 'garena store');
+  for (const html of [false, true]) {
+    const alert = parse(paytmReceipt({ html }));
+    assert.equal(alert.amountPaise, 107);
+    assert.equal(alert.occurredAt, paytmReceiptAt);
+    assert.equal(alert.precisionMs, 28_001);
+    assert.equal(alert.paytmReceiptId, 'mob27ec35f3382253d');
+  }
+  assert.equal(parse(paytmReceipt({ subjectAmount: '1.00', bodyAmount: '1' })).amountPaise, 100);
+  assert.equal(parse(paytmReceipt({ bodyAmount: '1.00' })), null);
+  assert.equal(parse(paytmReceipt({ merchant: 'OTHER STORE' })), null);
+  assert.equal(parse(paytmReceipt({ source: 'Card' })), null);
+  assert.equal(parse(paytmReceipt({ receivedAt: paytmReceiptAt - 1 })), null);
+  const unauthenticated = paytmReceipt();
+  unauthenticated.payload.headers[2].value = 'mx.google.com; dmarc=fail header.from=paytm.example';
+  assert.equal(parse(unauthenticated), null);
+});
+
+test('Paytm email confirms ₹1.07 directly and duplicate receipts cannot verify a second order', async () => {
+  const db = memoryDatabase();
+  const store = paymentStore({ ...config, gmailAutoConfirm: true }, db);
+  const orderId = 'first-107';
+  const create = (id, at) => db.transaction('checkoutV2', state => reserve(state, {
+    key: id, id, reference: id, amount: 107, start: 0, now: at, fingerprint: id, account: config.account
+  }).state);
+  const parse = message => gmailAlert(message, [paytmSender], 'GARENA STORE');
+  await create(orderId, paytmReceiptAt + 12_000);
+  const wrongAmount = parse(paytmReceipt({ subjectAmount: '1.00', bodyAmount: '1', id: 'whole-rupee' }));
+  assert.equal((await store.observe(wrongAmount, paytmReceiptAt + 30_000)).result, 'unmatched');
+  assert.equal((await store.get(orderId)).status, 'pending');
+  const valid = parse(paytmReceipt());
+  assert.equal((await store.observe(valid, paytmReceiptAt + 30_000)).result, 'succeeded');
+  assert.equal((await store.get(orderId)).verification, 'gmail_notification');
+  assert.deepEqual(Object.values(await store.outbox()).map(event => event.body.type), ['payment.succeeded']);
+  await create('second-107', paytmReceiptAt + 32_000);
+  assert.equal((await store.observe({ ...valid, eventId: 'duplicate-message', occurredAt: paytmReceiptAt + 33_000 },
+    paytmReceiptAt + 50_000)).result, 'duplicate');
+  assert.equal((await store.get('second-107')).status, 'pending');
+});
+
+test('Paytm email leaves two reservations in the same reported minute unresolved', async () => {
+  const db = memoryDatabase();
+  const store = paymentStore({ ...config, gmailAutoConfirm: true }, db);
+  for (const [id, offset] of [['prior', -285_000], ['current', 15_000]]) {
+    await db.transaction('checkoutV2', state => reserve(state, {
+      key: id, id, reference: id, amount: 107, start: 0, now: paytmReceiptAt + offset, fingerprint: id, account: config.account
+    }).state);
+  }
+  const valid = gmailAlert(paytmReceipt(), [paytmSender], 'GARENA STORE');
+  assert.equal((await store.observe(valid, paytmReceiptAt + 30_000)).result, 'ambiguous');
+  assert.equal((await store.get('current')).status, 'pending');
+  assert.deepEqual(await store.outbox(), {});
+});
+
 
 test('Gmail API scan uses OAuth, records matching evidence and skips known message IDs', async () => {
   const store = paymentStore(config, memoryDatabase());

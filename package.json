@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "google-auth-library": "11.4.1",
+    "html-to-text": "10.0.1",
     "qrcode": "1.5.4",
     "write-excel-file": "4.1.1"
   }

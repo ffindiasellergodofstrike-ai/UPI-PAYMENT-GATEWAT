@@ -70,6 +70,7 @@ export async function pollGmail(store, now = Date.now(), fetcher = fetch) {
   const senders = (process.env.GMAIL_ALERT_SENDERS || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
   if (!senders.length || senders.some(s => !/^[\w.+-]+@[\w.-]+$/.test(s))) throw new Error('Gmail settings incomplete');
   const label = configuredLabel();
+  const merchant = process.env.GMAIL_PAYTM_MERCHANT_NAME || process.env.PAYTM_PAYEE_NAME;
   const deadline = Date.now() + 23_000;
   const headers = await gmailHeaders(fetcher);
   const state = await store.snapshot();
@@ -93,7 +94,7 @@ export async function pollGmail(store, now = Date.now(), fetcher = fetch) {
         json(fetcher, API + '/messages/' + id + '?format=full', { headers })
       ));
       const results = await store.observeBatch(full.map(message => ({
-        source: 'gmail', eventId: message.id, evidence: gmailAlert(message, senders)
+        source: 'gmail', eventId: message.id, evidence: gmailAlert(message, senders, merchant)
       })), now);
       fetched += full.length;
       observed += results.filter(outcome => outcome.orderId).length;

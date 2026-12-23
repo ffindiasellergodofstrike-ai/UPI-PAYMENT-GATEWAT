@@ -97,7 +97,7 @@ Returns the payment fields from create, plus `customer`, excluding `qr`, `upiUri
 | `succeeded` | Notification matching or a merchant check confirmed the order |
 | `failed` | Merchant closed an unpaid order |
 
-A successful order's `verification` indicates the evidence source, such as `gmail_notification`, `android_notification` or `dashboard_verified`. Gmail and Android report notifications. Provider settlement records remain available through the provider. A Gmail credit without an exact checkout reference can remain `detected` for merchant review.
+A successful order's `verification` indicates the evidence source, such as `gmail_notification`, `android_notification` or `dashboard_verified`. An authenticated Paytm receipt can verify the exact paise amount against one reservation and uses its `MOB…` receipt ID for deduplication. Provider settlement records remain available through the provider.
 
 ## Verify a payment before fulfilment
 
