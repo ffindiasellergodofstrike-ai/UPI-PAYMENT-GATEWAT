@@ -4,6 +4,7 @@ const PAYTM = 'com.paytm.business';
 const MONTHS = 'jan feb mar apr may jun jul aug sep oct nov dec'.split(' ');
 const ignored = /\b(?:refund(?:ed)?|reversal|reversed|settlement|settled|payout|debited|withdrawn|you paid|failed|declined|pending|request(?:ed)?)\b/i;
 const amountPattern = '(?:₹\\s*|INR\\s*|Rs\\.?\\s*)([0-9][0-9,]*(?:\\.[0-9]{1,2})?)(?![0-9.])';
+const referencePattern = /\b(?:UTR|RRN|UPI\s*(?:ref(?:erence)?|transaction\s*id))\s*(?:no\.?\s*)?[:#-]?\s*(\d{12})\b/i;
 function parseAmount(text, hindiCredit = false) {
   if (!text || ignored.test(text) || (!hindiCredit && !/\b(?:received|credited)\b/i.test(text))) return null;
   try {
@@ -16,7 +17,7 @@ function parseAmount(text, hindiCredit = false) {
 }
 
 function reference(text) {
-  return text.match(/\b(?:UTR|RRN|UPI\s*(?:ref(?:erence)?|transaction\s*id))\s*(?:no\.?\s*)?[:#-]?\s*(\d{12})\b/i)?.[1] ?? null;
+  return text.match(referencePattern)?.[1] ?? null;
 }
 
 function checkoutReference(text) {
@@ -95,14 +96,24 @@ export function gmailAlert(message, allowedSenders) {
   const headers = message.payload?.headers ?? [];
   const header = name => headers.find(item => item.name.toLowerCase() === name)?.value ?? '';
   const sender = senderAddress(header('from'));
-  if (!allowedSenders.includes(sender) || !googleDmarcPass(header('authentication-results'), sender.split('@')[1])) return null;
-  const text = header('subject') + '\n' + plainText(message.payload || {});
+  const authentication = headers.filter(item => item.name.toLowerCase() === 'authentication-results' &&
+    /^mx\.google\.com\s*;/i.test(item.value.trim()));
+  if (!allowedSenders.includes(sender) || headers.filter(item => item.name.toLowerCase() === 'from').length !== 1 ||
+      authentication.length !== 1 || !googleDmarcPass(authentication[0].value, sender.split('@')[1])) return null;
+  const body = plainText(message.payload || {});
+  const text = header('subject') + '\n' + body;
   const amount = parseAmount(text);
-  const utr = reference(text);
+  const references = new Set([...text.matchAll(new RegExp(referencePattern, 'gi'))]
+    .map(match => match[1]));
+  const utr = references.size === 1 ? [...references][0] : null;
   const receivedAt = Number(message.internalDate);
   const explicitTime = paytmTime(text);
   if (explicitTime === false) return null;
   const occurredAt = explicitTime?.at ?? receivedAt;
   if (!amount || !utr || !Number.isSafeInteger(receivedAt) || occurredAt > receivedAt + 60_000 || !/^[\w-]+$/.test(message.id ?? '')) return null;
-  return { source: 'gmail', eventId: message.id, amountPaise: amount, reference: utr, orderId: checkoutReference(text), occurredAt, precisionMs: explicitTime?.precision ?? 1 };
+  return {
+    source: 'gmail', eventId: message.id, amountPaise: amount, reference: utr,
+    orderId: checkoutReference(text), occurredAt, precisionMs: explicitTime?.precision ?? 1,
+    postTimeOnly: !explicitTime
+  };
 }

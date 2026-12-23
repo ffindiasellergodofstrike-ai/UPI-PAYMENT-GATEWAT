@@ -81,13 +81,13 @@ export function orderList(orders, query, now) {
 
 // Only project the diagnostic fields needed for troubleshooting. No payer
 // names, notification text, transaction references or signing material.
-export function observerLog(alerts, now) {
+export function observerLog(alerts, now, source = 'android') {
   return Object.values(alerts ?? {})
-    .filter(row => row.source === 'android' && row.at >= now - 48 * 3600_000)
+    .filter(row => row.source === source && row.at >= now - 48 * 3600_000)
     .sort((a, b) => b.at - a.at).slice(0, 50)
     .map(row => ({
       amount: row.amountPaise ? money(row.amountPaise) : null,
-      paymentAt: row.paymentAt ?? null,
+      paymentAt: row.paymentAt ?? (source === 'gmail' ? row.occurredAt ?? null : null),
       precisionMs: row.paymentPrecisionMs ?? null, postedAt: row.postedAt ?? null, at: row.at,
       result: row.result, reason: row.reason ?? null, orderId: row.orderId ?? null
     }));

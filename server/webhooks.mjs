@@ -37,11 +37,11 @@ export async function sendEvent(store, settings, id, now = Date.now(), fetcher =
   });
 }
 
-export async function retryEvents(store, settings, now = Date.now()) {
+export async function retryEvents(store, settings, now = Date.now(), fetcher = fetch) {
   if (!settings.webhookUrl) return;
   const events = await store.outbox();
   const due = Object.entries(events || {}).filter(([, e]) =>
     !e.deliveredAt && !e.failedAt && e.nextAt <= now && !(e.leaseUntil > now)
   ).sort(([, a], [, b]) => a.nextAt - b.nextAt).slice(0, 12);
-  await Promise.allSettled(due.map(([id]) => sendEvent(store, settings, id, now)));
+  await Promise.allSettled(due.map(([id]) => sendEvent(store, settings, id, now, fetcher)));
 }

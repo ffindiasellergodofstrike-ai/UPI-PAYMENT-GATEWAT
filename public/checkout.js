@@ -13,13 +13,18 @@ function updateTimer() {
   if (seconds === 0) {
     $('payment').hidden = true;
     $('intent').removeAttribute('href');
-    $('status').textContent = 'QR expired. If you already paid, check your payment status below.';
+    showStatus('QR expired. Use Check payment status if you already paid.');
   }
+}
+
+function showStatus(message) {
+  if ($('status').textContent !== message) $('status').textContent = message;
 }
 
 async function check() {
   if (busy || done) return;
   busy = true;
+  $('check').disabled = true;
   try {
     const response = await fetch('/api/gateway?action=checkout', {
       method: 'POST',
@@ -31,42 +36,49 @@ async function check() {
     if (!response.ok) throw Error(order.error || 'Request failed');
     current = order;
     $('amount').textContent = money(order.payableAmount);
-    $('reference').textContent = 'Order ' + order.reference + ' · Requested ' + money(order.requestedAmount);
+    $('merchant').textContent = order.merchantName ?? '—';
+    $('reference').textContent = order.reference;
+    $('requested').textContent = money(order.requestedAmount);
+    $('requested-row').hidden = order.requestedAmount === order.payableAmount;
+    $('order-details').hidden = false;
     $('check').hidden = false;
     $('payment').hidden = true;
+    $('intent').removeAttribute('href');
 
     if (order.status === 'succeeded') {
-      $('status').textContent = 'Payment Successful';
+      $('amount-label').textContent = 'Amount paid';
+      $('payment-heading').textContent = 'Payment successful';
+      showStatus('Your payment is verified.');
       $('status').className = 'success';
-      $('reference').textContent = 'Order ' + order.reference;
-      $('payment-advice').textContent = 'Your payment is complete. Please do not pay again.';
-      $('intent').removeAttribute('href');
-      document.title = 'Payment Successful · UPI Gateway';
+      $('payment-advice').textContent = 'Keep the order reference for your records.';
+      document.title = 'Payment successful · UPI Gateway';
       $('check').hidden = true;
       done = true;
     } else if (order.status === 'detected') {
-      $('status').textContent = 'Payment detected. Awaiting merchant confirmation.';
+      showStatus('Payment detected. Verification is pending.');
     } else if (order.status === 'expired') {
-      $('status').textContent = Date.now() < order.matchUntil
-        ? 'QR expired. If you already paid, check your payment status below.'
-        : 'Checkout expired. If you already paid, contact the merchant with your receipt.';
+      showStatus('QR expired. If the status is still pending after paying, contact the merchant with your receipt.');
+    } else if (order.status === 'failed') {
+      showStatus('This payment link is closed. Ask the merchant for a new link if you still need to pay.');
     } else if (order.upiUri && /^upi:\/\/pay\?/.test(order.upiUri) &&
         /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(order.qr)) {
       $('qr').src = order.qr;
       $('intent').href = order.upiUri;
       $('payment').hidden = false;
-      $('status').textContent = 'Scan and pay the exact amount shown.';
+      showStatus('Scan the QR in your UPI app and pay the exact amount shown.');
       updateTimer();
     } else {
-      $('status').textContent = 'Payment is currently unavailable.';
+      showStatus('Payment is currently unavailable.');
     }
   } catch (error) {
     current = null;
-    $('status').textContent = error.message;
+    showStatus(error.message);
     $('payment').hidden = true;
+    $('intent').removeAttribute('href');
     $('check').hidden = false;
   } finally {
     busy = false;
+    $('check').disabled = false;
   }
 }
 
@@ -77,5 +89,6 @@ if (/^[a-f0-9-]{36}$/.test(id || '') && /^[a-f0-9]{64}$/.test(token || '')) {
   const interval = setInterval(() => done ? clearInterval(interval) : check(), 8000);
 } else {
   $('amount').textContent = 'Invalid payment link';
-  $('status').textContent = 'Ask the merchant for a valid payment link.';
+  $('amount-label').hidden = true;
+  showStatus('Ask the merchant for a valid payment link.');
 }

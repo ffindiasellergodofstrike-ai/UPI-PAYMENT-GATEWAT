@@ -149,7 +149,10 @@ export function paymentStore(settings, db = { get, transaction }) {
               ...(evidence.paymentAt && { paymentAt: evidence.paymentAt, paymentPrecisionMs: evidence.paymentPrecisionMs }),
               ...(evidence.postedAt && { postedAt: evidence.postedAt })
             })
-          } : {};
+          } : {
+            source: 'gmail',
+            ...(evidence && { amountPaise: evidence.amountPaise, occurredAt: evidence.occurredAt })
+          };
           state.alerts[key] = { ...audit, ...outcome, at: now };
           changed = true;
         });
@@ -242,6 +245,9 @@ function applyAlert(state, alert, settings, now) {
     ? { result: 'ambiguous', reason: 'multiple_reservations' }
     : { result: 'unmatched', reason: 'no_matching_reservation' };
   const [order] = candidates;
+  if (alert.source === 'gmail' && order.status === 'failed') {
+    return { result: 'unmatched', reason: 'closed_order', orderId: order.id };
+  }
   const referenceKey = alert.reference && digest(alert.reference);
   if ((referenceKey && state.references[referenceKey] && state.references[referenceKey].id !== order.id) ||
       (alert.reference && order.observedReference && alert.reference !== order.observedReference) ||
@@ -254,6 +260,9 @@ function applyAlert(state, alert, settings, now) {
     order.reviewReason = 'reservation_boundary';
     return { result: 'ambiguous', reason: 'reservation_boundary', orderId: order.id };
   }
+  if (alert.source === 'gmail' && !alert.orderId && alert.postTimeOnly && usedBefore(state, order)) {
+    return { result: 'ambiguous', reason: 'reused_amount', orderId: order.id };
+  }
   if (alert.reference) {
     state.references[referenceKey] = { id: order.id, at: now };
     order.observedReference = alert.reference;
@@ -261,8 +270,11 @@ function applyAlert(state, alert, settings, now) {
   order.sources = { ...order.sources, [alert.source]: true };
   if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
   order.alertTimeSource = alert.postTimeOnly ? 'notification_time' : 'payment_time';
-  if (alert.source === 'android' && settings.autoConfirm) {
-    const eventId = advance(state, order, 'succeeded', 'android_notification', now, settings);
+  const androidConfirmed = alert.source === 'android' && settings.autoConfirm;
+  const gmailConfirmed = alert.source === 'gmail' && settings.gmailAutoConfirm && alert.orderId && alert.reference;
+  if (androidConfirmed || gmailConfirmed) {
+    if (gmailConfirmed) order.confirmedReference = alert.reference;
+    const eventId = advance(state, order, 'succeeded', alert.source + '_notification', now, settings);
     return { result: 'succeeded', orderId: order.id, eventId };
   }
   if (order.status === 'detected') return { result: 'detected', orderId: order.id };

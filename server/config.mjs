@@ -34,7 +34,8 @@ export function settings() {
   if (webhookUrl) secret('MERCHANT_WEBHOOK_SECRET');
   return {
     vpa, name, origin: origin.origin, webhookUrl, account: digest(vpa.toLowerCase()),
-    autoConfirm: process.env.ANDROID_AUTO_CONFIRM === 'true'
+    autoConfirm: process.env.ANDROID_AUTO_CONFIRM === 'true',
+    gmailAutoConfirm: process.env.GMAIL_AUTO_CONFIRM === 'true'
   };
 }
 

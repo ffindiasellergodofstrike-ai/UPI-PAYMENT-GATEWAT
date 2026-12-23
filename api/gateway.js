@@ -4,14 +4,14 @@ import { fixedEqual, mac, requireBearer, secret, settings as readSettings } from
 import { closeSession, openSession, observerLog, orderList, requireSameOrigin, requireSession } from '../server/dashboard.mjs';
 import { customerDetails } from '../server/customer.mjs';
 import { dbConfigured } from '../server/database.mjs';
-import { pollGmail } from '../server/gmail.mjs';
+import { pollGmail, requireGmailPush, watchGmail } from '../server/gmail.mjs';
 import { amountPaise, digest, merchantView, paymentStore, problem, view } from '../server/payments.mjs';
 import { retryEvents, sendEvent } from '../server/webhooks.mjs';
 
 const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const referencePattern = /^[A-Za-z0-9_.:-]{1,100}$/;
 const dashboardActions = ['dashboard-login', 'dashboard-logout', 'dashboard-orders', 'dashboard-alerts', 'dashboard-create',
-  'dashboard-link', 'dashboard-confirm', 'dashboard-fail', 'dashboard-recheck'];
+  'dashboard-link', 'dashboard-confirm', 'dashboard-fail', 'dashboard-recheck', 'dashboard-gmail'];
 
 function payload(req) {
   let data = req.body;
@@ -89,8 +89,8 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
     const dashboard = dashboardActions.includes(action);
     try {
       if (action === 'health' && req.method === 'GET') return send(200, { ok: true, paymentsEnabled: process.env.GATEWAY_V2_ENABLED === 'true' });
-      if (!dashboard && !['create', 'status', 'checkout', 'android', 'confirm', 'fail', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');
-      const read = ['cron', 'status', 'dashboard-orders', 'dashboard-alerts'].includes(action);
+      if (!dashboard && !['create', 'status', 'verify', 'checkout', 'android', 'gmail-push', 'confirm', 'fail', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');
+      const read = ['cron', 'status', 'dashboard-orders', 'dashboard-alerts', 'dashboard-gmail'].includes(action);
       if (req.method !== (read ? 'GET' : 'POST')) throw problem(405, 'Method not allowed');
       const now = Date.now();
       if (dashboard) {
@@ -106,12 +106,19 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         requireSession(req, now);
       }
       const enabled = process.env.GATEWAY_V2_ENABLED === 'true';
-      if (!deps.dbConfigured() || (!enabled && !['dashboard-orders', 'dashboard-alerts', 'cron'].includes(action))) {
+      if (!deps.dbConfigured() || (!enabled && !['dashboard-orders', 'dashboard-alerts', 'dashboard-gmail', 'cron'].includes(action))) {
         throw problem(503, 'Gateway setup incomplete');
       }
       const settings = deps.readSettings();
       const store = deps.paymentStore(settings);
       if (action === 'dashboard-alerts') return send(200, { alerts: observerLog(await store.alerts(), now) });
+      if (action === 'dashboard-gmail') return send(200, {
+        alerts: observerLog(await store.alerts(), now, 'gmail'),
+        configured: ['GMAIL_CLIENT_ID', 'GMAIL_CLIENT_SECRET', 'GMAIL_REFRESH_TOKEN', 'GMAIL_ALERT_SENDERS'].every(key => Boolean(process.env[key])),
+        pushConfigured: ['GMAIL_PUBSUB_TOPIC', 'GMAIL_PUBSUB_AUDIENCE', 'GMAIL_PUBSUB_SERVICE_ACCOUNT', 'GMAIL_PUBSUB_SUBSCRIPTION',
+          'GMAIL_MAILBOX'].every(key => Boolean(process.env[key])),
+        autoConfirm: Boolean(settings.gmailAutoConfirm)
+      });
       if (action === 'dashboard-orders') {
         return send(200, { ...orderList(await store.orders(), req.query, now), paymentsEnabled: enabled,
           deviceId: process.env.ANDROID_DEVICE_ID || null });
@@ -135,13 +142,35 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       if (action === 'cron') {
         requireBearer(req, 'CRON_SECRET');
         if (!enabled) return send(200, { maintenance: 'skipped while payments are disabled' });
-        const results = await Promise.allSettled([deps.pollGmail(store, now), deps.retryEvents(store, settings, now)]);
-        const [gmail, webhooks] = results;
-        if (gmail.status === 'fulfilled' && gmail.value.enabled) await deps.retryEvents(store, settings, now);
+        const results = await Promise.allSettled([
+          deps.pollGmail(store, now), deps.retryEvents(store, settings, now),
+          process.env.GMAIL_PUBSUB_TOPIC ? (deps.watchGmail ?? watchGmail)() : { enabled: false }
+        ]);
+        const [gmail, webhooks, watch] = results;
+        if (gmail.status === 'fulfilled' && gmail.value.observed) await deps.retryEvents(store, settings, now);
         await store.maintain(now);
         return send(results.some(result => result.status === 'rejected') ? 502 : 200, {
-          gmail: gmail.status === 'fulfilled' ? gmail.value : 'poll failed', webhooks: webhooks.status
+          gmail: gmail.status === 'fulfilled' ? gmail.value : 'poll failed', webhooks: webhooks.status,
+          gmailWatch: watch.status === 'fulfilled' ? watch.value : 'watch renewal failed'
         });
+      }
+      if (action === 'gmail-push') {
+        await (deps.requireGmailPush ?? requireGmailPush)(req, payload(req));
+        await deps.pollGmail(store, now);
+        await deps.retryEvents(store, settings, now);
+        return send(200, { received: true });
+      }
+      if (action === 'verify') {
+        const data = payload(req);
+        const order = await merchantOrder(req, store, data.id);
+        if (typeof data.reference !== 'string' || !referencePattern.test(data.reference) || data.currency !== 'INR') {
+          throw problem(400, 'Provide the original order reference, payable amount, and INR currency');
+        }
+        if (order.reference !== data.reference || order.payablePaise !== amountPaise(data.payableAmount)) {
+          throw problem(409, 'Order details do not match');
+        }
+        const payment = view(order, now);
+        return send(200, { ...payment, verified: payment.status === 'succeeded' });
       }
       if (action === 'status') {
         const order = await merchantOrder(req, store, req.query.id);
@@ -161,7 +190,9 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         if (typeof data.id !== 'string' || !idPattern.test(data.id) || !fixedEqual(data.token, checkoutToken(data.id))) {
           throw problem(401, 'Invalid checkout token');
         }
-        return send(200, await paymentInstructions(await getOrder(store, data.id), settings));
+        const order = await getOrder(store, data.id);
+        return send(200, { ...await paymentInstructions(order, settings),
+          merchantName: order.account === settings.account ? settings.name : null });
       }
       if (action === 'android') {
         const alert = readAndroid(req, payload(req), now);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { gateway } from '../api/gateway.js';
 import { androidAlert, gmailAlert } from '../server/alerts.mjs';
-import { pollGmail } from '../server/gmail.mjs';
+import { pollGmail, requireGmailPush, watchGmail } from '../server/gmail.mjs';
 import { mac } from '../server/config.mjs';
 import { amountPaise, digest, paymentStore, reserve, view } from '../server/payments.mjs';
 import { retryEvents, sendEvent } from '../server/webhooks.mjs';
@@ -375,6 +375,94 @@ function request(handler, action, method, { body, headers = {}, id } = {}) {
     json(json) { return { status, json, headers: responseHeaders }; }
   });
 }
+
+test('authenticated Gmail push confirms an exact referenced credit and the merchant verifies it once', async t => {
+  const settings = { ...config, gmailAutoConfirm: true };
+  const store = paymentStore(settings, memoryDatabase());
+  const { order } = await store.create(orderInput('gmail-push', Date.now() - 60_000));
+  const sender = 'credit@payments.example';
+  const mailbox = 'merchant@example.test';
+  const audience = config.origin + '/api/gateway?action=gmail-push';
+  const serviceAccount = 'push@cloud.example.test';
+  const subscription = 'projects/test/subscriptions/gmail';
+  const topic = 'projects/test/topics/gmail';
+  const env = {
+    GMAIL_CLIENT_ID: 'test-id', GMAIL_CLIENT_SECRET: 'test-secret', GMAIL_REFRESH_TOKEN: 'test-refresh',
+    GMAIL_ALERT_SENDERS: sender, GMAIL_MAILBOX: mailbox, GMAIL_PUBSUB_AUDIENCE: audience,
+    GMAIL_PUBSUB_SERVICE_ACCOUNT: serviceAccount, GMAIL_PUBSUB_SUBSCRIPTION: subscription,
+    GMAIL_PUBSUB_TOPIC: topic, GMAIL_ALERT_LABEL_ID: 'Label_42', GARENA_SHOP_API_KEY: 'shop-' + key
+  };
+  const originals = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  t.after(() => {
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const now = Date.now();
+  const payableAmount = view(order, now).payableAmount;
+  const text = 'INR ' + payableAmount + ' credited. UTR: 432143214321. Order ' + order.id;
+  const mail = {
+    id: 'credit1', internalDate: String(now), payload: {
+      mimeType: 'text/plain', body: { data: Buffer.from(text).toString('base64url') },
+      headers: [{ name: 'From', value: sender },
+        { name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=payments.example' }]
+    }
+  };
+  const wrap = data => ({ ok: true, json: async () => data });
+  const fetcher = async (target, options) => {
+    const url = new URL(target);
+    if (url.origin === 'https://oauth2.googleapis.com') return wrap({ access_token: 'test-access' });
+    if (url.pathname.endsWith('/watch')) {
+      assert.deepEqual(JSON.parse(options.body), { topicName: topic, labelIds: ['Label_42'], labelFilterBehavior: 'include' });
+      return wrap({ expiration: '1900000000000' });
+    }
+    if (url.pathname.endsWith('/messages')) return wrap({ messages: [{ id: mail.id }] });
+    assert.match(url.pathname, /\/credit1$/);
+    return wrap(mail);
+  };
+  const verifier = { async verifyIdToken(options) {
+    assert.equal(options.audience, audience);
+    if (options.idToken !== 'google-token') throw Error('Invalid token');
+    return { getPayload: () => ({ email: serviceAccount, email_verified: true }) };
+  } };
+  const sent = [];
+  const handler = gateway({
+    paymentStore: () => store, dbConfigured: () => true, readSettings: () => settings,
+    requireGmailPush: (req, data) => requireGmailPush(req, data, verifier),
+    pollGmail: (store, now) => pollGmail(store, now, fetcher),
+    retryEvents: (store, settings, now) => retryEvents(store, settings, now, async (_url, { body }) => {
+      sent.push(JSON.parse(body));
+      return { ok: true };
+    })
+  });
+  const body = { subscription, message: { data: Buffer.from(JSON.stringify({ emailAddress: mailbox, historyId: '42' })).toString('base64') } };
+  const post = (action, body, key) => request(handler, action, 'POST', { body, headers: { authorization: 'Bearer ' + key } });
+  const expected = { id: order.id, reference: order.reference, payableAmount, currency: 'INR' };
+  assert.equal((await post('verify', expected, key)).json.verified, false);
+  assert.equal((await post('gmail-push', body, 'wrong')).status, 401);
+  assert.equal((await post('gmail-push', { ...body, subscription: 'other' }, 'google-token')).status, 400);
+  assert.equal((await post('gmail-push', body, 'google-token')).status, 200);
+  assert.equal((await post('gmail-push', body, 'google-token')).status, 200);
+  const verified = await post('verify', expected, key);
+  assert.equal(verified.json.verified, true);
+  assert.equal(verified.json.verification, 'gmail_notification');
+  assert.equal((await post('verify', { ...expected, payableAmount: '1.00' }, key)).status, 409);
+  assert.equal((await post('verify', expected, 'shop-' + key)).status, 404);
+  assert.equal((await store.get(order.id)).confirmedReference, '432143214321');
+  assert.deepEqual(sent.map(e => e.type), ['payment.succeeded']);
+  assert.deepEqual(await watchGmail(fetcher), { enabled: true, expiresAt: 1900000000000 });
+});
+
+test('an email without a checkout reference cannot automatically confirm a payment', async () => {
+  const store = paymentStore({ ...config, gmailAutoConfirm: true }, memoryDatabase());
+  const { order } = await store.create(orderInput('gmail-review'));
+  const evidence = paidAlert(order, { source: 'gmail', reference: '123412341234', orderId: null });
+  assert.equal((await store.observe(evidence, now)).result, 'detected');
+  assert.equal((await store.get(order.id)).status, 'detected');
+});
 
 test('storefront creates QR, polls, opens checkout and receives signed Android observation', async () => {
   const store = paymentStore(config, memoryDatabase());

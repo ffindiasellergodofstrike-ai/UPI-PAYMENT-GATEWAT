@@ -59,6 +59,17 @@ Enable Gmail API for your Google Cloud OAuth project. Obtain a refresh token wit
 
 Set `GMAIL_ALERT_SENDERS` to the exact sending addresses seen on genuine Paytm or bank credit alerts, separated by commas. Optionally filter by a Gmail label ID. The cron job searches recent mail via Gmail API, reads plain-text credit alerts and requires an allowlisted sender, a Gmail DMARC pass and a 12-digit UTR/RRN. It uses a bounded recent scan without modifying the inbox. Alerts that do not expose those fields stay unmatched. Test against redacted samples from your own mailbox before relying on detection. If Android and Gmail carry the same UTR, it can only attach to one order.
 
+For automatic confirmation, set `GMAIL_AUTO_CONFIRM=true` after validating a genuine credit template. The alert must include the `Order <gateway UUID>` payment note, the exact QR amount and a single UTR/RRN tied to the matching reservation. The payment time in the alert is used when available, otherwise Gmail's arrival time is used. A credit without the checkout note can be reviewed in the dashboard when its amount and timing identify one reservation. The **Email verification** page shows recent results and configuration flags without exposing mailbox credentials or email contents.
+
+For prompt processing on receipt, enable authenticated Google Pub/Sub push:
+
+1. In the Google Cloud project used for Gmail API, create a topic and give `gmail-api-push@system.gserviceaccount.com` its Pub/Sub Publisher role. Set `GMAIL_PUBSUB_TOPIC` to `projects/<project>/topics/<topic>`.
+2. Create a wrapped push subscription to `https://<gateway-origin>/api/gateway?action=gmail-push`. Enable push authentication and select a dedicated service account. Set `GMAIL_PUBSUB_SERVICE_ACCOUNT` to its email, `GMAIL_PUBSUB_SUBSCRIPTION` to `projects/<project>/subscriptions/<subscription>` and `GMAIL_PUBSUB_AUDIENCE` to the exact audience configured on the subscription. Grant the Pub/Sub service agent the permissions required to mint push tokens for that account.
+3. Set `GMAIL_MAILBOX` to the primary Gmail address associated with the refresh token. Keep the optional `GMAIL_ALERT_LABEL_ID` restricted to incoming payment alerts to reduce unrelated notifications.
+4. Run `/api/maintenance` once with the existing `CRON_SECRET` bearer to start the Gmail watch. The existing daily cron renews the watch and scans for missed notifications. Use an isolated mailbox, Vercel environment and Firebase database when testing.
+
+Storefronts can confirm orders using the [merchant verification API](docs/API.md#verify-a-payment-before-fulfilment), or receive signed `payment.succeeded` webhooks if a merchant endpoint is configured. The push path attempts delivery after processing the alert. Confirmation timing depends on when the sender delivers the email and when Google delivers the push.
+
 ## Verification
 
 Run `npm ci && npm test`. The tests simulate the Android and Gmail alerts, atomic order matching, browser checkout and signed webhook deliveries. Live verification requires merchant Android, Gmail and Firebase configuration.

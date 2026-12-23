@@ -35,6 +35,7 @@ function loginVisible(show) {
   state.signedIn = !show;
   if (show) {
     $('alert-rows').replaceChildren();
+    $('gmail-rows').replaceChildren();
     $('order-rows').replaceChildren();
     $('export-modal').close();
     $('export-form').reset();
@@ -104,6 +105,35 @@ async function refreshAlerts() {
   }
 }
 $('refresh-alerts').addEventListener('click', refreshAlerts);
+
+let gmailRequest = 0;
+async function refreshGmail() {
+  const seq = ++gmailRequest;
+  try {
+    const result = await request('dashboard-gmail');
+    if (!state.signedIn || seq !== gmailRequest) return;
+    $('gmail-connection').textContent = result.configured ? 'Configured' : 'Setup required';
+    $('gmail-push').textContent = result.pushConfigured ? 'Configured' : 'Scheduled scan';
+    $('gmail-auto').textContent = result.autoConfirm ? 'Enabled' : 'Off';
+    const body = $('gmail-rows');
+    const headers = body.closest('table').tHead.rows[0].cells;
+    body.replaceChildren(...result.alerts.map(alert => {
+      const row = document.createElement('tr');
+      const values = [alert.amount ? currency.format(alert.amount) : '—', logTime.format(alert.at),
+        alert.result.replaceAll('_', ' '), alert.reason?.replaceAll('_', ' ') || '—', alert.orderId || '—'];
+      values.forEach((value, index) => {
+        const cell = row.insertCell();
+        cell.textContent = value;
+        cell.dataset.label = headers[index].textContent;
+      });
+      return row;
+    }));
+    showMessage('gmail-summary', result.alerts.length ? '' : 'No recent email alerts.');
+  } catch (error) {
+    if (seq === gmailRequest) showMessage('gmail-summary', error.message);
+  }
+}
+$('refresh-gmail').addEventListener('click', refreshGmail);
 
 function orderRow(order) {
   const row = document.createElement('tr');
@@ -384,6 +414,7 @@ for (const item of document.querySelectorAll('[data-page]')) {
       $(button.dataset.page + '-page').hidden = button !== item;
     }
     if (item.dataset.page === 'android') void refreshAlerts();
+    if (item.dataset.page === 'gmail') void refreshGmail();
   });
 }
 $('observer-origin').textContent = location.origin;

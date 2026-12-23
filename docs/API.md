@@ -97,7 +97,20 @@ Returns the payment fields from create, plus `customer`, excluding `qr`, `upiUri
 | `succeeded` | Notification matching or a merchant check confirmed the order |
 | `failed` | Merchant closed an unpaid order |
 
-A successful order's `verification` indicates source, such as `android_notification` or `dashboard_verified`. Android confirmation is based on the merchant's signed notification and differs from a provider settlement response. Fulfil according to the evidence requirements of your storefront. Gmail may add evidence as `detected`.
+A successful order's `verification` indicates the evidence source, such as `gmail_notification`, `android_notification` or `dashboard_verified`. Gmail and Android report notifications. Provider settlement records remain available through the provider. A Gmail credit without an exact checkout reference can remain `detected` for merchant review.
+
+## Verify a payment before fulfilment
+
+`POST /api/gateway?action=verify` uses the same merchant bearer credential as create and status. Send values stored by the storefront when it created the gateway order. `payableAmount` is the exact amount returned by create, including the assigned paise.
+
+```bash
+curl 'https://upigateway-eta.vercel.app/api/gateway?action=verify' \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"8bff2711-1c81-4fcb-9e46-e21f1f56aa10","reference":"A-1234","payableAmount":"550.30","currency":"INR"}'
+```
+
+Returns public payment fields and `verified`, which is true only for `succeeded`. An unknown order or an order owned by another integration returns `404`. A mismatched reference or payable amount returns `409`. Pending, detected and expired payments can be checked again. Keep the bearer key on your server and fulfil once per gateway order ID.
 
 ## Close an unpaid QR
 
@@ -156,7 +169,8 @@ Pass the untouched request body as a Buffer. Validate the event type and find th
 | `GET /api/gateway?action=dashboard-alerts` | Merchant dashboard session. Latest 50 Android results within 48 hours. Returns amounts, payment/phone/server timestamps, match reason and order ID when known. No raw notification text. |
 | `POST /api/gateway?action=android` | Android relay only. Signs `<deviceId>.<Unix seconds>.<payload JSON string>` with `ANDROID_OBSERVER_SECRET`. Body contains `deviceId` and `payload`, the exact JSON string for the Paytm snapshot. Headers are `X-Observer-Timestamp` and `X-Observer-Signature` (hex). |
 | `GET /api/gateway?action=health` | Public service check returns `ok` and `paymentsEnabled`. |
-| `GET /api/maintenance` | `Authorization: Bearer <CRON_SECRET>`. Runs Gmail polling when configured, webhook retries and expired data cleanup. |
+| `GET /api/maintenance` | `Authorization: Bearer <CRON_SECRET>`. Scans Gmail, renews the Gmail watch when configured, retries webhooks and cleans up expired data. |
+| `POST /api/gateway?action=gmail-push` | Accepts authenticated, wrapped Google Pub/Sub notifications for the configured Gmail subscription and mailbox. A notification triggers an inbox scan. |
 
 Common errors return JSON containing `error`.
 

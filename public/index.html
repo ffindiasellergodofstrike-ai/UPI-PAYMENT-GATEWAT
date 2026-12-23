@@ -33,6 +33,7 @@
       <nav aria-label="Dashboard navigation">
         <button type="button" data-page="orders" aria-current="page"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM2 10h20M6 15h4"/></svg> Payments</button>
         <button type="button" data-page="developers"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg> Developers</button>
+        <button type="button" data-page="gmail"><span class="nav-envelope" aria-hidden="true">✉</span> <span>Email<span class="wide"> verification</span></span></button>
         <button type="button" data-page="android"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2h10a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1ZM11 18h2"/></svg> <span>Android<span class="wide"> observer</span></span></button>
       </nav>
       <button id="logout" class="sign-out" type="button"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/></svg> Sign out</button>
@@ -42,7 +43,7 @@
       <div class="content">
         <section id="orders-page">
           <div class="page-heading">
-            <div><h1>Payments</h1></div>
+            <div><h1>Payments</h1><p>Create links, track incoming UPI payments, and review verification.</p></div>
             <div class="heading-actions">
               <button type="button" id="export" class="secondary"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg> <span>Export<span class="wide"> data</span></span></button>
               <button type="button" id="new-link" class="primary" disabled><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg> New payment link</button>
@@ -87,11 +88,32 @@
             </article>
             <article class="panel documentation">
               <h2>Check status and webhooks</h2>
-              <p>Read the order with <code>GET /api/gateway?action=status&amp;id=&lt;id&gt;</code> using the same bearer key.</p>
+              <p>Use <code>POST /api/gateway?action=verify</code> with the same bearer key and the order ID, reference, exact payable amount, and currency. Fulfil when <code>verified</code> is true.</p>
+              <p>For status polling, use <code>GET /api/gateway?action=status&amp;id=&lt;id&gt;</code>.</p>
               <p>For push updates, configure <code>MERCHANT_WEBHOOK_URL</code> and verify signed <code>payment.detected</code> and <code>payment.succeeded</code> events on your server.</p>
               <a class="secondary" href="https://github.com/ffindiasellergodofstrike-ai/UPI-PAYMENT-GATEWAT/blob/main/docs/API.md">Integration guide ↗</a>
             </article>
           </div>
+        </section>
+
+        <section id="gmail-page" hidden>
+          <div class="page-heading"><div><h1>Email verification</h1><p>Review credit alerts received by the merchant mailbox.</p></div></div>
+          <div class="metrics email-metrics" aria-label="Email configuration">
+            <article><p>Gmail connection</p><strong id="gmail-connection">—</strong></article>
+            <article><p>Push settings</p><strong id="gmail-push">—</strong></article>
+            <article><p>Automatic confirmation</p><strong id="gmail-auto">—</strong></article>
+          </div>
+          <section class="panel" aria-labelledby="gmail-log-title">
+            <header class="panel-header">
+              <div><h2 id="gmail-log-title">Recent email alerts</h2><p>Last 48 hours · IST</p></div>
+              <button type="button" class="secondary" id="refresh-gmail">Refresh</button>
+            </header>
+            <div class="table-scroll">
+              <table><thead><tr><th>Amount</th><th>Processed</th><th>Result</th><th>Reason</th><th>Order ID</th></tr></thead>
+              <tbody id="gmail-rows"></tbody></table>
+            </div>
+            <p id="gmail-summary" class="empty" role="status">Loading email alerts…</p>
+          </section>
         </section>
 
         <section id="android-page" hidden>
