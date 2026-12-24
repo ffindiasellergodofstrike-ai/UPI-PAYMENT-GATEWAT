@@ -39,8 +39,21 @@ export function settings() {
   if (origin.pathname !== '/' || origin.search) throw problem(503, 'APP_BASE_URL must be an origin');
   const webhookUrl = process.env.MERCHANT_WEBHOOK_URL ? httpsUrl(process.env.MERCHANT_WEBHOOK_URL).href : null;
   if (webhookUrl) secret('MERCHANT_WEBHOOK_SECRET');
+  const shopWebhookUrl = process.env.SHOP_PAYMENT_WEBHOOK_URL;
+  let shopWebhook = null;
+  if (shopWebhookUrl) {
+    const url = httpsUrl(shopWebhookUrl);
+    const origins = new Set([url.origin, ...(process.env.SHOP_PAYMENT_WEBHOOK_SITE_ORIGINS ?? '')
+      .split(',').map(origin => origin.trim()).filter(Boolean).map(origin => {
+        const address = httpsUrl(origin);
+        if (address.pathname !== '/' || address.search) throw problem(503, 'Invalid shop webhook site origin');
+        return address.origin;
+      })]);
+    secret('SHOP_PAYMENT_WEBHOOK_SECRET');
+    shopWebhook = { url: url.href, origins };
+  }
   return {
-    vpa, name, origin: origin.origin, webhookUrl, account: digest(vpa.toLowerCase()),
+    vpa, name, origin: origin.origin, webhookUrl, shopWebhook, account: digest(vpa.toLowerCase()),
     ...verificationModes()
   };
 }
