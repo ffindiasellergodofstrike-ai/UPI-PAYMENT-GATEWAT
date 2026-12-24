@@ -282,12 +282,13 @@ test('An email-confirmed payment cannot be credited again by a delayed Android a
   const email = gmailAlert(paytmReceipt({ paytmId: first.gatewayReference }), [paytmSender], 'GARENA STORE');
   assert.equal((await store.observe(email, paytmReceiptAt + 30_000)).result, 'succeeded');
   await reserveExact('too-soon', paytmReceiptAt + 60_000, 2);
-  assert.notEqual((await store.get('too-soon')).payablePaise, first.payablePaise);
+  assert.equal((await store.get('too-soon')).payablePaise, first.payablePaise);
+  await store.fail('too-soon', paytmReceiptAt + 61_000);
   await reserveExact('second', paytmReceiptAt + 300_000, 3);
   const second = await store.get('second');
   const postedAt = paytmReceiptAt + 310_000;
   const lateAndroid = paidAlert(second, { occurredAt: postedAt, eventId: 'delayed-credit', postTimeOnly: true });
-  assert.equal((await store.observe(lateAndroid, postedAt)).reason, 'payment_time_required_after_email_confirmation');
+  assert.equal((await store.observe(lateAndroid, postedAt)).result, 'ambiguous');
   assert.equal((await store.get('second')).status, 'pending');
   assert.equal((await store.observe({ ...lateAndroid, eventId: 'new-credit', gatewayReference: second.gatewayReference }, postedAt)).result, 'succeeded');
   assert.deepEqual(Object.values(await store.outbox()).map(event => event.body.payment.id), ['first', 'second']);
@@ -391,7 +392,7 @@ test('Android still auto-confirms when Paytm reports a time rounded to the minut
   assert.equal((await store.observe(evidence, now + 90_000)).result, 'succeeded');
 });
 
-test('an expired amount can match a new order without a checkout reference or UTR', async () => {
+test('a reused amount requires a checkout reference and rejects another order UTR', async () => {
   const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
   const differentKey = key => ({ ...orderInput(key, now), amount: 55099 });
   const original = (await store.create(differentKey('original'))).order;
@@ -402,11 +403,12 @@ test('an expired amount can match a new order without a checkout reference or UT
   const delayed = paidAlert(original, { occurredAt: release - 1000, eventId: 'old-event', reference: '123456789012' });
   assert.equal((await store.observe(delayed, release + 1000)).orderId, original.id);
   assert.equal((await store.get(original.id)).status, 'succeeded');
-  const copiedReference = { ...newCredit, eventId: 'copied-reference', reference: delayed.reference };
+  const copiedReference = { ...newCredit, orderId: reissue.id, eventId: 'copied-reference', reference: delayed.reference };
   assert.equal((await store.observe(copiedReference, release + 1000)).result, 'conflict');
   const oldQr = { ...newCredit, eventId: 'original-qr', orderId: original.id };
   assert.equal((await store.observe(oldQr, release + 1000)).result, 'unmatched');
-  assert.equal((await store.observe(newCredit, release + 1000)).result, 'succeeded');
+  assert.equal((await store.observe(newCredit, release + 1000)).reason, 'gateway_reference_required_after_reuse');
+  assert.equal((await store.observe({ ...newCredit, eventId: 'referenced-credit', gatewayReference: reissue.gatewayReference }, release + 1000)).result, 'succeeded');
   assert.equal((await store.get(reissue.id)).reviewReason, undefined);
   assert.equal(Object.keys(await store.outbox()).length, 2);
 });
@@ -462,7 +464,9 @@ test('signed Android credits release a paid amount immediately and emit one webh
 
   t.mock.timers.setTime(now + 12_000);
   const secondAlert = snapshot(second.payableAmount, { id: 'b'.repeat(64), postedAt: Date.now() });
-  assert.equal((await sendAlert(secondAlert)).json.result, 'succeeded');
+  assert.notEqual((await sendAlert(secondAlert)).json.result, 'succeeded');
+  const referencedAlert = { ...secondAlert, id: 'c'.repeat(64), text: secondAlert.text + '\nOrder ' + second.gatewayReference };
+  assert.equal((await sendAlert(referencedAlert)).json.result, 'succeeded');
   assert.equal((await read(second.id)).json.status, 'succeeded');
   assert.equal((await store.get(second.id)).reviewReason, undefined);
   assert.deepEqual(delivered.map(event => [event.type, event.payment.id]), [
@@ -1159,4 +1163,34 @@ test('Garena Shop uses separate credentials, IDs and polling, with no cross-stor
   } finally {
     delete process.env.GARENA_SHOP_API_KEY;
   }
+});
+
+
+test('cancel releases a referenced QR immediately without crediting a new order from an old alert', async () => {
+  const db = memoryDatabase();
+  const store = paymentStore({ ...config, autoConfirm: true, gmailAutoConfirm: true }, db);
+  const allocate = (id, at, gatewayNumber) => db.transaction('checkoutV2', state => reserve(state, {
+    key: id, id, reference: id, amount: 55099, start: 0, now: at, fingerprint: id,
+    account: config.account, gatewayNumber
+  }).state);
+  await allocate('old', now - 1000, 1);
+  const old = await store.get('old');
+  await store.fail('old', now);
+  await allocate('new', now + 1, 2);
+  const current = await store.get('new');
+  assert.equal(current.payablePaise, old.payablePaise);
+  assert.equal(current.referenceRequired, true);
+  const at = now + 500;
+  const ambiguous = await store.observe(paidAlert(current, { eventId: 'no-reference', occurredAt: at }), at);
+  assert.notEqual(ambiguous.result, 'succeeded');
+  const late = await store.observe({ source: 'gmail', eventId: 'old-receipt', amountPaise: old.payablePaise,
+    occurredAt: at, paytmReceiptId: old.gatewayReference.toLowerCase() }, at);
+  assert.notEqual(late.result, 'succeeded');
+  assert.equal((await store.get('new')).status, 'pending');
+  const paid = await store.observe({ source: 'gmail', eventId: 'new-receipt', amountPaise: current.payablePaise,
+    occurredAt: at, paytmReceiptId: current.gatewayReference.toLowerCase() }, at);
+  assert.equal(paid.result, 'succeeded');
+  assert.equal((await store.get('old')).status, 'failed');
+  await allocate('third', at + 1, 3);
+  assert.equal((await store.get('third')).payablePaise, current.payablePaise);
 });

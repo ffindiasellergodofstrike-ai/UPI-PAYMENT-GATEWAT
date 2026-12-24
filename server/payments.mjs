@@ -35,7 +35,14 @@ function reservationEnd(order) {
 
 function releaseAt(state, slot) {
   const order = state.orders[slot.id];
-  return order ? reservationEnd(order) : slot.releaseAt;
+  if (!order) return slot.releaseAt;
+  // Allocation can finish before the payment-evidence window. Keep the original
+  // window intact so a delayed receipt still belongs to its original reference.
+  if (order.gatewayReference) {
+    if (order.status === 'succeeded' && Number.isSafeInteger(order.succeededAt)) return Math.min(matchUntil(order), order.succeededAt);
+    if (order.status === 'failed' && Number.isSafeInteger(order.failedAt)) return Math.min(matchUntil(order), order.failedAt);
+  }
+  return reservationEnd(order);
 }
 
 function usedBefore(state, order) {
@@ -88,6 +95,8 @@ export function reserve(state, input) {
     break;
   }
   if (!payable) throw problem(409, 'All amounts for this rupee value are reserved. Try again later.');
+  const referenceRequired = Object.values(state.orders).some(order =>
+    order.account === input.account && order.payablePaise === payable);
   const expiresAt = input.now + CHECKOUT_WINDOW;
   let gatewayReference;
   if (input.gatewayNumber !== undefined) {
@@ -103,6 +112,7 @@ export function reserve(state, input) {
     createdAt: input.now, expiresAt, matchUntil: expiresAt,
     status: 'pending', account: input.account, source: input.source ?? 'api',
     ...(gatewayReference && { gatewayReference }),
+    ...(referenceRequired && { referenceRequired: true }),
     ...(site && { siteId: site.id, siteName: site.name }),
     ...(input.returnUrl && { returnUrl: input.returnUrl }),
     ...(input.customer && { customer: input.customer })
@@ -284,13 +294,16 @@ function applyAlert(state, alert, settings, now) {
   }
   const candidates = Object.values(state.orders).filter(order =>
     order.account === settings.account && order.payablePaise === alert.amountPaise &&
-    start < reservationEnd(order) && end >= order.createdAt && (!alert.orderId || order.id === alert.orderId) &&
+    start < matchUntil(order) && end >= order.createdAt && (!alert.orderId || order.id === alert.orderId) &&
     (!alert.gatewayReference || order.gatewayReference === alert.gatewayReference)
   );
   if (candidates.length !== 1) return candidates.length
     ? { result: 'ambiguous', reason: 'multiple_reservations' }
     : { result: 'unmatched', reason: 'no_matching_reservation' };
   const [order] = candidates;
+  if (order.referenceRequired && !alert.orderId && !alert.gatewayReference) {
+    return { result: 'unmatched', reason: 'gateway_reference_required_after_reuse', orderId: order.id };
+  }
   if (alert.source === 'gmail' && order.status === 'failed') {
     return { result: 'unmatched', reason: 'closed_order', orderId: order.id };
   }
@@ -301,7 +314,7 @@ function applyAlert(state, alert, settings, now) {
     return { result: 'conflict', reason: 'reference_conflict', orderId: order.id };
   }
   // Rounded times can straddle either end of the reservation.
-  if (start < order.createdAt || end >= reservationEnd(order)) {
+  if (start < order.createdAt || end >= matchUntil(order)) {
     if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
     order.reviewReason = 'reservation_boundary';
     return { result: 'ambiguous', reason: 'reservation_boundary', orderId: order.id };
@@ -341,7 +354,7 @@ function applyPaytmReceipt(state, alert, settings, now, start, end) {
 
   let candidates;
   const matches = order => order && order.account === settings.account && order.payablePaise === alert.amountPaise &&
-    start < reservationEnd(order) && end >= order.createdAt;
+    start < matchUntil(order) && end >= order.createdAt;
   if (/^mob[a-z0-9]{10,40}$/.test(alert.paytmReceiptId)) {
     // Older links lack a gateway reference. Count all overlapping reservations before falling back to amount.
     candidates = Object.values(state.orders).filter(matches);
