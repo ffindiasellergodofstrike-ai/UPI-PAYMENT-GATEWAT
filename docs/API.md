@@ -9,7 +9,7 @@ Gateway origin `https://upigateway-eta.vercel.app`. Routes and examples describe
 3. For gateway-hosted checkout, redirect to `checkoutUrl`. You can pass `returnUrl` on your registered origin. After payment the link back includes `gateway_order_id`. Use that value as a lookup reference and verify the result on the storefront backend.
 4. For merchant-hosted checkout, render the supplied `qr`, `upiUri`, exact `payableAmount` and expiry on your own page. Poll the gateway from the storefront server and return only the relevant state to the customer. Never put the website key in browser code. Verify the order ID, storefront reference, exact amount and currency before fulfilling once.
 
-Send the website key as `Authorization: Bearer <key>`. The legacy `GATEWAY_API_KEY` remains available to existing integrations and has no access to registered websites' orders. Registered websites poll status or use `verify`. The legacy signed webhook continues serving only its existing integration. All JSON endpoints use `Content-Type: application/json` for bodies. The gateway rejects payloads above its 16,384-character JSON limit.
+Send the website key as `Authorization: Bearer <key>`. The legacy `GATEWAY_API_KEY` remains available to existing integrations and has no access to registered websites' orders. Registered websites can poll status or use `verify`. ShopGarena can also receive a dedicated signed webhook for its checkout references. All JSON endpoints use `Content-Type: application/json` for bodies. The gateway rejects payloads above its 16,384-character JSON limit.
 
 ## Create a payment
 
@@ -127,6 +127,8 @@ Closing removes the QR from gateway checkout responses. A customer must not be i
 
 Set `MERCHANT_WEBHOOK_URL` and `MERCHANT_WEBHOOK_SECRET` in the gateway. The gateway sends a JSON POST containing `id` (event ID), `type`, `createdAt` and `payment`. The event type is `payment.succeeded`. The `payment` object contains order ID, reference, status, amounts, validation source and timestamps. Customer contact data is available through the authenticated status call.
 
+Configure ShopGarena separately with `SHOP_PAYMENT_WEBHOOK_URL` and a dedicated `SHOP_PAYMENT_WEBHOOK_SECRET` shared with its backend. ShopGarena checkout references qualify when created by its legacy shop key or a registered storefront whose origin matches the endpoint origin. `SHOP_PAYMENT_WEBHOOK_SITE_ORIGINS` can add comma-separated HTTPS origins for registered aliases. ShopGarena events use the dedicated endpoint and secret. Other registered websites and the legacy merchant retain their existing delivery rules.
+
 Headers include `X-Gateway-Timestamp` (Unix seconds), `X-Gateway-Event-Id` and `X-Gateway-Signature`. The signature is `sha256=<hex>`, computed with HMAC-SHA256 over the timestamp, a dot and the exact raw request body.
 
 ```js
@@ -200,4 +202,4 @@ Successful orders and historical orders with unresolved verification evidence re
 
 Set a separate server-only `GARENA_SHOP_API_KEY` of at least 32 characters on the gateway and the shop. This optional credential uses the same create, status and fail endpoints, with an independent idempotency namespace. The two API keys cannot access each other's orders. The merchant dashboard remains shared. Both stores reserve amounts against the same receiving account.
 
-The shop polls authenticated status, adding `qr=1` when the customer reloads an active checkout. Include the original order reference with the ID when closing an unpaid QR. No events for these orders go to the default merchant webhook.
+The shop can read its signed webhook confirmation or poll authenticated status, adding `qr=1` when the customer reloads an active checkout. Include the original order reference with the ID when closing an unpaid QR. ShopGarena events use its dedicated webhook when configured.

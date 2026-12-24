@@ -376,12 +376,17 @@ function complete(state, order, verification, now, settings) {
   order.status = 'succeeded';
   order.verification = verification;
   delete order.reviewReason;
-  // Website integrations poll their own orders. Keep the legacy webhook scoped to legacy callers.
-  if (!settings.webhookUrl || order.source === 'garena-shop' || order.siteId) return null;
+  const shopOrder = /^GS:ORDNUM\d{20}:[\w-]+:\d{5,15}$/.test(order.reference) && (
+    order.source === 'garena-shop' ||
+    (order.source === 'storefront' && order.siteId &&
+      settings.shopWebhook?.origins.has(state.sites[order.siteId]?.origin)));
+  const shopDelivery = shopOrder && settings.shopWebhook;
+  if (!shopDelivery && (!settings.webhookUrl || order.source === 'garena-shop' || order.siteId)) return null;
   const type = 'payment.succeeded';
   const id = digest(order.id + ':' + type);
   state.outbox[id] = {
     createdAt: now, attempts: 0, nextAt: now,
+    ...(shopDelivery && { destination: 'shop' }),
     body: { id, type, createdAt: now, payment: view(order, now) }
   };
   return id;
