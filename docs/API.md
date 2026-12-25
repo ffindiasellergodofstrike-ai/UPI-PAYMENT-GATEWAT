@@ -1,6 +1,6 @@
 # UPI Gateway API
 
-Gateway origin `https://upigateway-eta.vercel.app`. Routes and examples describe this checkout revision. Use the configured origin for other installations.
+Gateway origin `https://upi-payment-gatewat-lac.vercel.app`. Routes and examples describe this checkout revision. Use the configured origin for other installations.
 
 ## Storefront integration
 
@@ -15,11 +15,11 @@ Send the website key as `Authorization: Bearer <key>`. The legacy `GATEWAY_API_K
 
 `POST /api/gateway?action=create`
 
-Required headers are `Authorization: Bearer <GATEWAY_API_KEY>` and `Idempotency-Key: <stable checkout attempt ID>`.
+Required headers are `Authorization: Bearer <WEBSITE_API_KEY>` and `Idempotency-Key: <stable checkout attempt ID>`.
 
 ```bash
-curl -X POST 'https://upigateway-eta.vercel.app/api/gateway?action=create' \
-  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+curl -X POST 'https://upi-payment-gatewat-lac.vercel.app/api/gateway?action=create' \
+  -H "Authorization: Bearer $WEBSITE_API_KEY" \
   -H 'Idempotency-Key: A-550-attempt-1' \
   -H 'Content-Type: application/json' \
   -d '{
@@ -64,7 +64,7 @@ Example response
   "verification": null,
   "succeededAt": null,
   "status": "pending",
-  "checkoutUrl": "https://upigateway-eta.vercel.app/checkout.html#<order-id>.<checkout-token>",
+  "checkoutUrl": "https://upi-payment-gatewat-lac.vercel.app/checkout.html#<order-id>.<checkout-token>",
   "upiUri": "upi://pay?pa=merchant%40paytm&pn=Example%20Merchant&am=550.00&cu=INR&tn=Order%20GWP00000000000101&tr=GWP00000000000101",
   "qr": "data:image/png;base64,<image>",
   "customer": {
@@ -84,8 +84,8 @@ Multiple orders can share the same amount. Auto-confirmation requires a matching
 `GET /api/gateway?action=status&id=<gateway-order-id>`
 
 ```bash
-curl -G 'https://upigateway-eta.vercel.app/api/gateway' \
-  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+curl -G 'https://upi-payment-gatewat-lac.vercel.app/api/gateway' \
+  -H "Authorization: Bearer $WEBSITE_API_KEY" \
   --data-urlencode 'action=status' \
   --data-urlencode 'id=8bff2711-1c81-4fcb-9e46-e21f1f56aa10'
 ```
@@ -106,8 +106,8 @@ A successful order's `verification` indicates the evidence source, such as `gmai
 `POST /api/gateway?action=verify` uses the same merchant bearer credential as create and status. Send values stored by the storefront when it created the gateway order. The `id` request field accepts the UUID or the displayed `gatewayReference`. The `reference` request field remains the original storefront reference. `payableAmount` is the exact amount returned by create, including any requested paise.
 
 ```bash
-curl 'https://upigateway-eta.vercel.app/api/gateway?action=verify' \
-  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+curl 'https://upi-payment-gatewat-lac.vercel.app/api/gateway?action=verify' \
+  -H "Authorization: Bearer $WEBSITE_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"id":"8bff2711-1c81-4fcb-9e46-e21f1f56aa10","reference":"A-1234","payableAmount":"550.00","currency":"INR"}'
 ```
@@ -178,6 +178,7 @@ Pass the untouched request body as a Buffer. Validate the event type and find th
 | `POST /api/gateway?action=dashboard-confirm` | Same-origin merchant session, JSON `{"id":"<order ID>","reference":"<12-digit UTR>","verifiedAmount":"550.00"}`. |
 | `POST /api/gateway?action=dashboard-fail` | Same-origin merchant session, JSON `{"id":"<order ID>"}`; marks an unpaid order failed. |
 | `POST /api/gateway?action=dashboard-recheck` | Same-origin merchant session, JSON `{"id":"<order ID>"}`; rechecks eligible legacy Android evidence. |
+| `GET /api/gateway?action=dashboard-site-read&id=<site-id>` | Dashboard session. Returns saved flags and revision without secret material. An unreadable enabled secret returns 409. |
 | `GET /api/gateway?action=dashboard-alerts` | Merchant dashboard session. Latest 50 Android results within 48 hours. Returns amounts, payment/phone/server timestamps, match reason and order ID when known. No raw notification text. |
 | `POST /api/gateway?action=android` | Android relay only. Signs `<deviceId>.<Unix seconds>.<payload JSON string>` with `ANDROID_OBSERVER_SECRET`. Body contains `deviceId` and `payload`, the exact JSON string for the Paytm snapshot. Headers are `X-Observer-Timestamp` and `X-Observer-Signature` (hex). |
 | `GET /api/gateway?action=health` | Public service check returns `ok` and `paymentsEnabled`. |
