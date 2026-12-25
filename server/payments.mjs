@@ -33,6 +33,11 @@ function reservationEnd(order) {
     : expiry;
 }
 
+function closedEvidenceEnd(order) {
+  if (!order.gatewayReference || !Number.isSafeInteger(order.failedAt)) return null;
+  return Math.min(matchUntil(order), order.failedAt);
+}
+
 function releaseAt(state, slot) {
   const order = state.orders[slot.id];
   if (!order) return slot.releaseAt;
@@ -40,7 +45,7 @@ function releaseAt(state, slot) {
   // window intact so a delayed receipt still belongs to its original reference.
   if (order.gatewayReference) {
     if (order.status === 'succeeded' && Number.isSafeInteger(order.succeededAt)) return Math.min(matchUntil(order), order.succeededAt);
-    if (order.status === 'failed' && Number.isSafeInteger(order.failedAt)) return Math.min(matchUntil(order), order.failedAt);
+    if (order.status === 'failed') return closedEvidenceEnd(order) ?? reservationEnd(order);
   }
   return reservationEnd(order);
 }
@@ -304,7 +309,9 @@ function applyAlert(state, alert, settings, now) {
   if (order.referenceRequired && !alert.orderId && !alert.gatewayReference) {
     return { result: 'unmatched', reason: 'gateway_reference_required_after_reuse', orderId: order.id };
   }
-  if (alert.source === 'gmail' && order.status === 'failed') {
+  const closedAt = order.status === 'failed' ? closedEvidenceEnd(order) : null;
+  if (order.status === 'failed' && (order.gatewayReference || alert.source === 'gmail') &&
+      (closedAt === null || start >= closedAt || (!alert.orderId && !alert.gatewayReference))) {
     return { result: 'unmatched', reason: 'closed_order', orderId: order.id };
   }
   const referenceKey = alert.reference && digest(alert.reference);
@@ -314,7 +321,7 @@ function applyAlert(state, alert, settings, now) {
     return { result: 'conflict', reason: 'reference_conflict', orderId: order.id };
   }
   // Rounded times can straddle either end of the reservation.
-  if (start < order.createdAt || end >= matchUntil(order)) {
+  if (start < order.createdAt || end >= (closedAt ?? matchUntil(order))) {
     if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
     order.reviewReason = 'reservation_boundary';
     return { result: 'ambiguous', reason: 'reservation_boundary', orderId: order.id };
@@ -370,12 +377,15 @@ function applyPaytmReceipt(state, alert, settings, now, start, end) {
     : { result: 'unmatched', reason: 'no_matching_reservation' };
 
   const [order] = candidates;
-  if (order.status === 'failed') return { result: 'unmatched', reason: 'closed_order', orderId: order.id };
+  const closedAt = order.status === 'failed' ? closedEvidenceEnd(order) : null;
+  if (order.status === 'failed' && (closedAt === null || start >= closedAt)) {
+    return { result: 'unmatched', reason: 'closed_order', orderId: order.id };
+  }
   if (order.status === 'succeeded') {
     state.references[receiptKey] = { id: order.id, at: now };
     return { result: 'already_succeeded', orderId: order.id };
   }
-  if (end >= matchUntil(order)) return { result: 'ambiguous', reason: 'reservation_boundary', orderId: order.id };
+  if (end >= (closedAt ?? matchUntil(order))) return { result: 'ambiguous', reason: 'reservation_boundary', orderId: order.id };
 
   state.references[receiptKey] = { id: order.id, at: now };
   order.sources = { ...order.sources, gmail: true };
