@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="hi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Website integration · UPI Gateway</title><link rel="stylesheet" href="/guide.css"></head>
+<body><main>
+<a href="/">← Gateway dashboard</a>
+<h1>अपनी वेबसाइट को UPI Gateway से जोड़ें</h1>
+<p>हर वेबसाइट के लिए अलग API key और अलग webhook secret रखें। सभी साइटों का पैसा gateway के एक ही UPI खाते में जाता है। हर नई साइट के लिए gateway redeploy करने की ज़रूरत नहीं है।</p>
+<nav><a href="#site">वेबसाइट</a> · <a href="#payment">Checkout</a> · <a href="#verify">Webhook</a> · <a href="#check">जाँच</a> · <a href="#gateway">Gateway ENV</a></nav>
+<section id="site"><h2>1. वेबसाइट रजिस्टर करें</h2>
+<ol><li>Dashboard → Websites में नाम और पूरा HTTPS origin डालें, जैसे <code>https://shop.example.com</code>। इसमें कोई path या query न जोड़ें। वही domain चुनें जो बिना redirect के खुलता है। www और बिना www अलग हैं।</li>
+<li>मिली हुई <code>gw_site_…</code> key को सुरक्षित रखें। पुरानी registration के लिए पहले मौजूदा key देखें। Rotate key करते ही पुरानी key काम करना बंद कर देगी।</li>
+<li>उस वेबसाइट का <b>Webhook</b> खोलें। Gateway अपने आप <code>https://shop.example.com/api/payment-webhook</code> बनाता है। वेबसाइट के backend पर इसी path पर POST handler बनाना होगा। Public HTTPS port 443 रखें। केवल static HTML हो तो server function जोड़ें।</li>
+<li>मौजूदा receiver का secret है तो वही डालें। नए setup में Generate और फिर Copy secret दबाएँ। इसे सुरक्षित रखें। बाद में dashboard इसे वापस नहीं दिखाता।</li></ol>
+<h3>वेबसाइट के Vercel project में</h3>
+<p>Settings → Environment Variables → Production में नीचे की values अलग-अलग save करें। ये उदाहरण के variable names हैं। आपका backend जिन नामों को पढ़ता है वही इस्तेमाल करें।</p>
+<pre>UPI_GATEWAY_ORIGIN=https://upi-payment-gatewat-lac.vercel.app
+WEBSITE_API_KEY=&lt;इस वेबसाइट की gw_site_… key&gt;
+PAYMENT_WEBHOOK_SECRET=&lt;इसी वेबसाइट का signing secret&gt;</pre>
+<p><b>KodaShop के लिए</b> origin का नाम ऊपर जैसा है। Website key को <code>GARENA_SHOP_API_KEY</code> और signing secret को <code>SHOP_PAYMENT_WEBHOOK_SECRET</code> में रखें। Receiver URL <code>https://www.codashop.online/api/payment-webhook</code> है।</p>
+<p>ENV बदलने पर उसी वेबसाइट को redeploy करें। ये keys browser, Git, URL, logs, NEXT_PUBLIC_ या VITE_ में न डालें। Signing secret और API key अलग हैं।</p>
+<p>अब gateway में <b>Save &amp; enable</b> दबाएँ। Saved and verified आने पर फिर Webhook → Check saved status खोलें। Website active और Webhook enabled होने चाहिए। यह database की पुष्टि है। Delivery की जाँच चरण 4 में करें।</p></section>
+<section id="payment"><h2>2. अपने server से payment बनाएँ</h2>
+<p>Cart से server पर amount निकालें। हर checkout attempt की अपनी स्थिर Idempotency-Key रखें। Network retry में वही key और वही body भेजें। बदली body पर 409 आता है।</p>
+<pre>POST /api/gateway?action=create
+Authorization: Bearer &lt;website API key&gt;
+Content-Type: application/json
+Idempotency-Key: cart-101-attempt-1
+
+{"reference":"cart-101","amount":"499.00","currency":"INR"}</pre>
+<p>Reference में 1–100 ASCII अक्षर, अंक या <code>_.:-</code> रखें। ₹1 से ₹1,00,000 तक अधिकतम दो दशमलव दें। Gateway अतिरिक्त पैसे नहीं जोड़ता। Optional <code>customer</code> दें तो name, mobile और email तीनों भेजें। Developers में copy करने योग्य उदाहरण हैं।</p>
+<p>Response से UUID <code>id</code>, GWP वाला <code>gatewayReference</code>, reference, payableAmount और currency अपने order के साथ save करें। <code>checkoutUrl</code> खोलें या अपनी साइट पर <code>qr</code>, <code>upiUri</code>, payableAmount और expiry दिखाएँ। QR पाँच मिनट का है। Optional returnUrl उसी registered origin पर रखें।</p></section>
+<section id="verify"><h2>3. Payment की पुष्टि करें</h2>
+<ol><li>Webhook handler में JSON parse करने से पहले raw bytes लें। <code>X-Gateway-Timestamp</code> Unix seconds है। पाँच मिनट से अधिक अंतर होने पर request अस्वीकार करें।</li>
+<li>उसी site secret से <code>HMAC-SHA256(timestamp + "." + rawBody)</code> निकालें। <code>sha256=</code> और hex digest को <code>X-Gateway-Signature</code> से बराबर लंबाई पर timing-safe compare करें।</li>
+<li>JSON में <code>type</code> payment.succeeded और <code>id</code> का X-Gateway-Event-Id से मेल जाँचें। <code>payment.id</code> से अपना saved order ढूँढ़ें। उसी वेबसाइट की bearer key और stored values से verify करें। नीचे के उदाहरण में अपनी वास्तविक GWP ID या UUID डालें।</li></ol>
+<pre>POST /api/gateway?action=verify
+Authorization: Bearer &lt;website API key&gt;
+Content-Type: application/json
+
+{"id":"GWP00000000000101","reference":"cart-101",
+ "payableAmount":"499.00","currency":"INR"}</pre>
+<p>केवल <code>verified: true</code> और सही order, reference, amount व currency पर fulfil करें। Database transaction में event ID और gateway order ID को unique रखें। Duplicate delivery पर दोबारा credit न दें। सुरक्षित रूप से record होने पर 2xx दें। Temporary failure पर retry के लिए 5xx दें।</p>
+<p>Checkout खुला हो तो server से उसी bearer key पर <code>GET /api/gateway?action=status&amp;id=&lt;UUID&gt;</code> लगभग हर 5 सेकंड में देखें। Webhook के बाद भी अंतिम server status जाँचें। Success पर polling रोकें। Pending या expired को paid न मानें। देर से आई receipt का reconciliation रखें।</p></section>
+<section id="check"><h2>4. Go-live जाँच और समस्या समाधान</h2>
+<p>Website API key से test order बनाएँ। Dashboard का manual link इस जाँच के लिए सही नहीं है। अधिकृत test payment के बाद gateway में succeeded, receiver logs में POST 2xx, verify में true और website में एक ही credit देखें।</p>
+<ul><li><b>Save अटका</b> — पहले Check saved status देखें। तुरंत नया secret generate न करें। Session expire हो तो फिर login करें। Enabled दिखने से यह साबित नहीं होता कि दोनों ओर वही secret है। कॉपी खो गई हो तो दोनों तरफ एक नया secret साथ में लगाएँ।</li>
+<li><b>401 / 403</b> — create में website key और webhook में signature, clock, raw body व deployed secret जाँचें।</li>
+<li><b>404 / redirect</b> — production domain और POST path जाँचें। Verify में सही site key व order ID देखें। <b>409</b> पर stored reference, amount और attempt key जाँचें।</li>
+<li><b>Gateway pending</b> — Paytm receipt पर GWP ID, amount और payment time जाँचें। Gmail push और watch देखें। Pending QR के backup checks के लक्ष्य 3:00 और 4:58 हैं। Queue में देरी हो सकती है। Website webhook gateway के successful होने के बाद जाता है।</li></ul></section>
+<section id="gateway"><h2>5. Gateway ENV · एक बार का setup</h2>
+<p>ये केवल gateway project के Production environment में रखें। चालू setup में मौजूदा values बनाए रखें। बदलाव पर gateway redeploy करें।</p>
+<ul><li><code>APP_BASE_URL</code> में gateway HTTPS origin, <code>PAYTM_UPI_ID</code> में receiving VPA और <code>PAYTM_PAYEE_NAME</code> में payee name रखें। Setup पूरा होने पर <code>GATEWAY_V2_ENABLED=true</code> करें।</li>
+<li><code>GATEWAY_ADMIN_KEY</code> dashboard login, <code>CRON_SECRET</code> maintenance और <code>GATEWAY_SIGNING_SECRET</code> encryption के लिए अलग मजबूत secrets रखें। Signing secret बदलने से पुराने webhook secrets पढ़े नहीं जा सकेंगे।</li>
+<li>Firebase Realtime Database का <code>FIREBASE_DATABASE_URL</code> और उसी project की service account से <code>FIREBASE_CLIENT_EMAIL</code>, <code>FIREBASE_PRIVATE_KEY</code> लगाएँ। Browser access बंद रखें।</li>
+<li>Gmail read-only OAuth से <code>GMAIL_CLIENT_ID</code>, <code>GMAIL_CLIENT_SECRET</code>, <code>GMAIL_REFRESH_TOKEN</code> लें। <code>GMAIL_MAILBOX</code> में merchant inbox, <code>GMAIL_ALERT_SENDERS</code> में सही sender और <code>GMAIL_PAYTM_MERCHANT_NAME</code> में receipt का In Account of नाम रखें। <code>GMAIL_ALERT_LABEL_ID</code> वैकल्पिक है। <code>GMAIL_AUTO_CONFIRM=true</code> करें।</li>
+<li>Google Pub/Sub में authenticated wrapped POST को gateway के <code>/api/gateway?action=gmail-push</code> पर भेजें। Full resource names को <code>GMAIL_PUBSUB_TOPIC</code> और <code>GMAIL_PUBSUB_SUBSCRIPTION</code> में, push identity और audience को <code>GMAIL_PUBSUB_SERVICE_ACCOUNT</code> और <code>GMAIL_PUBSUB_AUDIENCE</code> में रखें। Deploy के बाद server से <code>GET /api/maintenance</code> पर CRON_SECRET bearer के साथ watch शुरू करें। <code>gmailWatch.enabled</code> और expiry जाँचें। Daily cron इसे renew करता है।</li>
+<li>Gmail-only setup में <code>ANDROID_AUTO_CONFIRM=false</code> रखें। Android observer होने पर ही <code>ANDROID_DEVICE_ID</code> और <code>ANDROID_OBSERVER_SECRET</code> की ज़रूरत है।</li>
+<li>Legacy direct integrations में <code>GATEWAY_API_KEY</code>, <code>MERCHANT_WEBHOOK_URL</code>, <code>MERCHANT_WEBHOOK_SECRET</code> और पुराने ShopGarena setup में <code>GARENA_SHOP_API_KEY</code>, <code>SHOP_PAYMENT_WEBHOOK_URL</code>, <code>SHOP_PAYMENT_WEBHOOK_SECRET</code>, <code>SHOP_PAYMENT_WEBHOOK_SITE_ORIGINS</code> हो सकते हैं। नई registrations के लिए gateway में इनकी प्रति न बनाएँ। पुराने integrations जाँचे बिना इन्हें न हटाएँ।</li></ul>
+<a href="https://github.com/ffindiasellergodofstrike-ai/UPI-PAYMENT-GATEWAT/blob/main/docs/VERCEL.md">OAuth और Pub/Sub setup ↗</a> · <a href="https://github.com/ffindiasellergodofstrike-ai/UPI-PAYMENT-GATEWAT/blob/main/docs/API.md">API और signature code ↗</a></section>
+</main></body></html>
