@@ -1194,3 +1194,38 @@ test('cancel releases a referenced QR immediately without crediting a new order 
   await allocate('third', at + 1, 3);
   assert.equal((await store.get('third')).payablePaise, current.payablePaise);
 });
+
+test('a referenced payment made before cancellation can settle the old QR after amount reuse', async () => {
+  for (const source of ['android', 'gmail']) {
+    const db = memoryDatabase();
+    const store = paymentStore({ ...config, autoConfirm: true, gmailAutoConfirm: true }, db);
+    const allocate = (id, at, gatewayNumber) => db.transaction('checkoutV2', state => reserve(state, {
+      key: id, id, reference: id, amount: 55099, start: 0, now: at, fingerprint: id,
+      account: config.account, gatewayNumber
+    }).state);
+
+    await allocate('original', now - 3000, 1);
+    const original = await store.get('original');
+    await store.fail('original', now);
+    await allocate('replacement', now + 1, 2);
+    const replacement = await store.get('replacement');
+    assert.equal(replacement.payablePaise, original.payablePaise);
+
+    const evidence = {
+      source, eventId: 'paid-before-close', amountPaise: original.payablePaise,
+      occurredAt: now - 2000, precisionMs: 1,
+      ...(source === 'gmail'
+        ? { paytmReceiptId: original.gatewayReference.toLowerCase() }
+        : { gatewayReference: original.gatewayReference, reference: '123456789012' }),
+    };
+    const spanning = await store.observe({ ...evidence, eventId: 'crosses-close', precisionMs: 3000 }, now + 1000);
+    assert.equal(spanning.result, 'ambiguous');
+    const confirmation = await store.observe(evidence, now + 1000);
+    assert.equal(confirmation.result, 'succeeded');
+    assert.equal(confirmation.orderId, original.id);
+    assert.equal((await store.get(replacement.id)).status, 'pending');
+    assert.equal(Object.values(await store.outbox()).length, 1);
+    assert.deepEqual(await store.observe(evidence, now + 2000), confirmation);
+    assert.equal(Object.values(await store.outbox()).length, 1);
+  }
+});

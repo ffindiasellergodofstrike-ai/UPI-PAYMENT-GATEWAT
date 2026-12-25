@@ -115,7 +115,7 @@ Returns public payment fields and `verified`, which is true only for `succeeded`
 
 ## Close an unpaid QR
 
-`POST /api/gateway?action=fail` closes one active pending QR before a storefront starts a replacement order. It requires the same `GATEWAY_API_KEY` bearer credential used for create and status, with JSON `{"id":"<gateway-order-id>"}`. The storefront must first check the current status. The endpoint refuses confirmed orders and historical orders awaiting verification.
+`POST /api/gateway?action=fail` closes one active pending QR before a storefront starts a replacement order. Use the same bearer credential as create and status and send `{"id":"<gateway-order-id>","reference":"<merchant-reference>"}` for a storefront order. Check the current status first. Closing a referenced QR releases its exact payable amount for reuse immediately. The original order can still settle if a verified receipt identifies that QR and shows a payment entirely before cancellation. Receipts after cancellation or with a time range spanning cancellation cannot confirm a replacement by amount alone. The endpoint refuses confirmed orders and historical orders awaiting verification.
 
 Closing removes the QR from gateway checkout responses. A customer must not be instructed to pay a closed QR, including any saved image, because a transfer to it can require manual investigation.
 
