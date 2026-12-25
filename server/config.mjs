@@ -52,8 +52,12 @@ export function settings() {
     secret('SHOP_PAYMENT_WEBHOOK_SECRET');
     shopWebhook = { url: url.href, origins };
   }
+  const codashopWebhook = secret('CODASHOP_PAYMENT_WEBHOOK_SECRET', false) ? {
+    url: 'https://www.codashop.online/api/payment-webhook',
+    origins: new Set(['https://www.codashop.online', 'https://codashop.online']),
+  } : null;
   return {
-    vpa, name, origin: origin.origin, webhookUrl, shopWebhook, account: digest(vpa.toLowerCase()),
+    vpa, name, origin: origin.origin, webhookUrl, shopWebhook, codashopWebhook, account: digest(vpa.toLowerCase()),
     ...verificationModes()
   };
 }

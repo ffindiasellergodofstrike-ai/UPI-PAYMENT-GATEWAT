@@ -520,48 +520,60 @@ test('signed webhook is leased, retries keep same event ID and successful delive
   assert.equal((await store.outbox())[eventId].deliveredAt, now + 60_000);
 });
 
-test('ShopGarena signs success separately and retries only to the dedicated website endpoint', async t => {
+test('ShopGarena and Codashop sign success separately and retry only to their own endpoints', async t => {
   const shopSecret = 'shop-webhook-' + key;
   process.env.SHOP_PAYMENT_WEBHOOK_SECRET = shopSecret;
-  t.after(() => { delete process.env.SHOP_PAYMENT_WEBHOOK_SECRET; });
+  const codashopSecret = 'codashop-webhook-' + key;
+  process.env.CODASHOP_PAYMENT_WEBHOOK_SECRET = codashopSecret;
+  t.after(() => {
+    delete process.env.SHOP_PAYMENT_WEBHOOK_SECRET;
+    delete process.env.CODASHOP_PAYMENT_WEBHOOK_SECRET;
+  });
   const settings = { ...config, shopWebhook: {
     url: 'https://www.shopgarena.in/api/payment-webhook',
     origins: new Set(['https://www.shopgarena.in', 'https://shopgarena.in']),
+  }, codashopWebhook: {
+    url: 'https://www.codashop.online/api/payment-webhook',
+    origins: new Set(['https://www.codashop.online', 'https://codashop.online']),
   } };
   const store = paymentStore(settings, memoryDatabase());
   const reference = 'GS:ORDNUM20260827000000000001:dia-2:11111111';
   const siteId = 'a'.repeat(32);
   const otherId = 'b'.repeat(32);
+  const codashopId = 'c'.repeat(32);
   await store.createSite({ id: siteId, origin: 'https://shopgarena.in', active: true });
   await store.createSite({ id: otherId, origin: 'https://other.example.test', active: true });
+  await store.createSite({ id: codashopId, origin: 'https://codashop.online', active: true });
   const scoped = { source: 'storefront', reference };
   const one = (await store.create({ ...orderInput('shop'), ...scoped, siteId })).order;
   const two = (await store.create({ ...orderInput('other'), ...scoped, siteId: otherId })).order;
   const three = (await store.create({ ...orderInput('legacy'), reference })).order;
   const four = (await store.create({ ...orderInput('shop-key'), source: 'garena-shop', reference })).order;
-  for (const [index, order] of [one, two, three, four].entries()) {
+  const five = (await store.create({ ...orderInput('codashop'), ...scoped, siteId: codashopId })).order;
+  for (const [index, order] of [one, two, three, four, five].entries()) {
     await store.confirm(order.id, String(123456789200 + index), now, order.payablePaise);
   }
   const outbox = await store.outbox();
   assert.equal(Object.values(outbox).some(e => e.body.payment.id === two.id), false);
-  assert.equal(Object.keys(outbox).length, 3);
+  assert.equal(Object.keys(outbox).length, 4);
   const attempts = new Map();
   const fetcher = async (url, { headers, body }) => {
     const event = JSON.parse(body);
     const legacy = event.payment.id === three.id;
-    assert.equal(url, legacy ? config.webhookUrl : settings.shopWebhook.url);
+    const codashop = event.payment.id === five.id;
+    assert.equal(url, legacy ? config.webhookUrl : codashop ? settings.codashopWebhook.url : settings.shopWebhook.url);
     assert.equal(headers['x-gateway-signature'], 'sha256=' + mac(
-      legacy ? process.env.MERCHANT_WEBHOOK_SECRET : shopSecret, headers['x-gateway-timestamp'] + '.' + body));
+      legacy ? process.env.MERCHANT_WEBHOOK_SECRET : codashop ? codashopSecret : shopSecret, headers['x-gateway-timestamp'] + '.' + body));
     assert.equal(headers['x-gateway-event-id'], event.id);
     assert.equal(event.payment.verification, 'dashboard_verified');
     assert.equal('customer' in event.payment, false);
     const count = (attempts.get(event.id) ?? 0) + 1;
     attempts.set(event.id, count);
-    return new Response(null, { status: event.payment.id === one.id && count === 1 ? 409 : 204 });
+    return new Response(null, { status: (event.payment.id === one.id || codashop) && count === 1 ? 409 : 204 });
   };
   await retryEvents(store, settings, now, fetcher);
   await retryEvents(store, settings, now + 60_000, fetcher);
-  assert.deepEqual([...attempts.values()].sort(), [1, 1, 2]);
+  assert.deepEqual([...attempts.values()].sort(), [1, 1, 2, 2]);
 });
 
 function request(handler, action, method, { body, headers = {}, id } = {}) {

@@ -399,17 +399,17 @@ function complete(state, order, verification, now, settings) {
   order.status = 'succeeded';
   order.verification = verification;
   delete order.reviewReason;
-  const shopOrder = /^GS:ORDNUM\d{20}:[\w-]+:\d{5,15}$/.test(order.reference) && (
-    order.source === 'garena-shop' ||
-    (order.source === 'storefront' && order.siteId &&
-      settings.shopWebhook?.origins.has(state.sites[order.siteId]?.origin)));
-  const shopDelivery = shopOrder && settings.shopWebhook;
-  if (!shopDelivery && (!settings.webhookUrl || order.source === 'garena-shop' || order.siteId)) return null;
+  const storefrontOrigin = order.source === 'storefront' && state.sites[order.siteId]?.origin;
+  const shopReference = /^GS:ORDNUM\d{20}:[\w-]+:\d{5,15}$/.test(order.reference);
+  const codashopDelivery = shopReference && settings.codashopWebhook?.origins.has(storefrontOrigin);
+  const shopDelivery = shopReference && settings.shopWebhook &&
+    (order.source === 'garena-shop' || settings.shopWebhook.origins.has(storefrontOrigin));
+  if (!codashopDelivery && !shopDelivery && (!settings.webhookUrl || order.source === 'garena-shop' || order.siteId)) return null;
   const type = 'payment.succeeded';
   const id = digest(order.id + ':' + type);
   state.outbox[id] = {
     createdAt: now, attempts: 0, nextAt: now,
-    ...(shopDelivery && { destination: 'shop' }),
+    ...(codashopDelivery ? { destination: 'codashop' } : shopDelivery ? { destination: 'shop' } : {}),
     body: { id, type, createdAt: now, payment: view(order, now) }
   };
   return id;
