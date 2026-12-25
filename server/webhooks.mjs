@@ -64,10 +64,36 @@ export async function sendEvent(store, settings, id, now = Date.now(), fetcher =
 }
 
 export async function retryEvents(store, settings, now = Date.now(), fetcher = fetch) {
+  const started = performance.now();
+  const deadline = started + 20_000;
   const events = await store.outbox();
   const due = Object.entries(events || {}).filter(([, e]) =>
     e.body.type === 'payment.succeeded' && routable(e, settings) &&
     !e.deliveredAt && !e.failedAt && e.nextAt <= now && !(e.leaseUntil > now)
-  ).sort(([, a], [, b]) => a.nextAt - b.nextAt).slice(0, 12);
-  await Promise.allSettled(due.map(([id]) => sendEvent(store, settings, id, now, fetcher)));
+  ).sort(([, a], [, b]) => a.nextAt - b.nextAt);
+  // Serve the oldest event for each destination before its second event.
+  // Keep the previous concurrency bound while draining more than one wave.
+  const groups = new Map();
+  for (const [id, event] of due) {
+    const key = event.siteId || event.destination || 'merchant';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(id);
+  }
+  const lanes = [...groups.values()].map(ids => ({ ids, index: 0 }));
+  let cursor = 0;
+  async function worker() {
+    while (cursor < lanes.length && performance.now() < deadline) {
+      const lane = lanes[cursor++];
+      const id = lane.ids[lane.index++];
+      if (lane.index < lane.ids.length) lanes.push(lane);
+      try {
+        // Use fresh lease and signature times on later waves.
+        await sendEvent(store, settings, id, now + Math.floor(performance.now() - started), fetcher);
+      } catch {
+        // Durable outbox and lease expiry allow recovery on a later sweep.
+        console.error('Webhook retry interrupted');
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(due.length, 12) }, worker));
 }

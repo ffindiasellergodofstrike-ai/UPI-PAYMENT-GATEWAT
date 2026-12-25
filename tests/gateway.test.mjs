@@ -1383,3 +1383,88 @@ test('backup skips paid, cancelled, disabled and stale QR checks', async () => {
       'final', now + (kind === 'stale' ? 360001 : 298000), () => assert.fail('unexpected Gmail scan'));
   }
 });
+
+test('concurrent reservation batches preserve earlier snapshots and unique references', async () => {
+  let state = { alerts: { sentinel: { untouched: true } } };
+  const initial = state;
+  const snapshots = [];
+  const db = {
+    async transaction(path, mutate, options) {
+      assert.equal(path, 'checkoutV2');
+      assert.equal(options.immutable, true);
+      const next = mutate(state);
+      if (next !== undefined) state = next;
+      snapshots.push(state);
+      return { value: state, changed: next !== undefined };
+    }
+  };
+  const store = paymentStore(config, db);
+  const orders = await Promise.all(Array.from({ length: 500 }, (_, i) =>
+    store.create(orderInput('batch-' + i))));
+  assert.equal(new Set(orders.map(x => x.order.gatewayReference)).size, 500);
+  assert.equal(initial.orders, undefined);
+  assert.equal(snapshots[0].alerts, initial.alerts);
+  for (const key of ['orders', 'idempotency', 'gatewayOrders']) {
+    assert.equal(Object.keys(snapshots[0][key]).length, 1);
+    assert.equal(Object.keys(state[key]).length, 500);
+  }
+  assert.equal((await store.create(orderInput('batch-1'))).order.id, orders[1].order.id);
+  await assert.rejects(store.create({ ...orderInput('batch-1'), amount: 70000 }), { status: 409 });
+  assert.equal(Object.keys(state.orders).length, 500);
+});
+
+test('five stores auto-confirm equal amounts, isolate signed retries and never replay delivered events', async () => {
+  const settings = { ...config, autoConfirm: true, gmailAutoConfirm: true };
+  const store = paymentStore(settings, memoryDatabase());
+  const { sealHook } = await import('../server/site-hooks.mjs');
+  const sites = [];
+  const owners = new Map();
+  const batch = [];
+  for (let i = 0; i < 5; i++) {
+    const id = String(i + 1).repeat(32);
+    const origin = 'https://shop' + i + '.example';
+    const signing = ('test-site-' + i).repeat(5);
+    sites.push({ origin, signing });
+    await store.createSite({ id, origin, name: 'Site ' + i, active: true,
+      hook: { enabled: true, sealed: sealHook(id, origin, signing) } });
+    for (let n = 0; n < 16; n++) {
+      const { order } = await store.create({ ...orderInput('site-' + i + '-' + n), siteId: id, source: 'storefront' });
+      owners.set(order.id, i);
+      const source = n % 2 ? 'android' : 'gmail';
+      const eventId = source + ':' + order.id;
+      batch.push({ source, eventId, evidence: paidAlert(order, { source, eventId,
+        reference: String(100000000000 + owners.size), occurredAt: now - 500 }) });
+    }
+  }
+  const outcomes = await store.observeBatch(batch, now);
+  assert.equal(outcomes.length, 80);
+  assert.ok(outcomes.every(out => out.result === 'succeeded' && out.eventId));
+  assert.equal(new Set(outcomes.map(out => out.eventId)).size, 80);
+  await store.observeBatch(batch, now);
+  assert.equal(Object.keys(await store.outbox()).length, 80);
+  const deliveries = [];
+  let inFlight = 0, peak = 0;
+  const send = async (url, { headers, body }) => {
+    const { payment, id } = JSON.parse(body);
+    const owner = owners.get(payment.id);
+    const { origin, signing } = sites[owner];
+    const valid = url === origin + '/api/payment-webhook' &&
+      headers['x-gateway-event-id'] === id && payment.status === 'succeeded' &&
+      headers['x-gateway-signature'] === 'sha256=' + mac(signing, headers['x-gateway-timestamp'] + '.' + body);
+    deliveries.push({ owner, id, valid });
+    peak = Math.max(peak, ++inFlight);
+    await new Promise(resolve => setImmediate(resolve));
+    inFlight--;
+    return { ok: owner !== 0 || deliveries.length > 80 };
+  };
+  await retryEvents(store, settings, now, send);
+  assert.equal(deliveries.length, 80);
+  assert.equal(new Set(deliveries.slice(0, 5).map(x => x.owner)).size, 5);
+  assert.ok(peak <= 12);
+  await retryEvents(store, settings, now + 61_000, send);
+  await retryEvents(store, settings, now + 300_000, send);
+  assert.equal(deliveries.length, 96);
+  assert.ok(deliveries.every(x => x.valid));
+  assert.ok(deliveries.slice(80).every(x => x.owner === 0));
+  assert.ok(Object.values(await store.outbox()).every(x => x.deliveredAt));
+});

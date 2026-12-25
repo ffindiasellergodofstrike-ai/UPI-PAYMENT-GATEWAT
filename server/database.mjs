@@ -76,9 +76,9 @@ export async function get(path, query) {
   return (await request(path, { query })).value;
 }
 
-export function transaction(path, mutate) {
+export function transaction(path, mutate, { immutable = false } = {}) {
   return new Promise((resolve, reject) => {
-    const operation = { mutate, resolve, reject };
+    const operation = { mutate, immutable, resolve, reject };
     const pending = writeQueues.get(path);
     if (pending) {
       pending.push(operation);
@@ -120,7 +120,7 @@ async function commit(path, batch) {
     let changed = false;
     const outcomes = batch.map(operation => {
       try {
-        const next = operation.mutate(batch.length === 1 ? value : structuredClone(value));
+        const next = operation.mutate(batch.length === 1 || operation.immutable ? value : structuredClone(value));
         if (next === undefined) return { changed: false, value };
         value = next;
         changed = true;
@@ -133,8 +133,16 @@ async function commit(path, batch) {
     const write = await request(path, { method: 'PUT', data: value, etag: snapshot.etag });
     if (!write.conflict) return outcomes;
     if (performance.now() >= deadline) break;
-    await pause(Math.floor(Math.random() * Math.min(12 * 2 ** attempt, 225)));
-    snapshot = write.etag ? write : await request(path, { readTag: true });
+    if (attempt + 1 === CONFLICT_LIMIT) break;
+    // Retry once immediately with the 412 snapshot. After backing off,
+    // fetch a fresh ETag so we don't keep submitting stale writes.
+    if (attempt === 0 && write.etag) {
+      snapshot = write;
+      continue;
+    }
+    await pause(Math.floor(Math.random() * Math.min(40 * 2 ** attempt, 1200)));
+    if (performance.now() >= deadline) break;
+    snapshot = await request(path, { readTag: true });
   }
   throw Object.assign(Error('Gateway is busy. Retry with the same request ID.'), { status: 503 });
 }

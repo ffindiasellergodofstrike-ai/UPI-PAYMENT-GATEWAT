@@ -102,9 +102,16 @@ export function paymentStore(settings, db = { get, transaction }) {
         key: digest(input.key), gatewayNumber: randomInt(GATEWAY_REFERENCE_SPACE)
       };
       const result = await db.transaction(ROOT, state => {
-        const next = reserve(state, candidate);
+        // Only these three maps receive new entries. Keep earlier transaction
+        // outcomes intact without cloning every historical order and alert.
+        const next = reserve({
+          ...state,
+          orders: { ...state?.orders },
+          gatewayOrders: { ...state?.gatewayOrders },
+          idempotency: { ...state?.idempotency }
+        }, candidate);
         return next.created ? next.state : undefined;
-      });
+      }, { immutable: true });
       const orderId = result.value.idempotency[candidate.key].id;
       return { order: result.value.orders[orderId], created: result.changed };
     },
