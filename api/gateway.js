@@ -1,7 +1,7 @@
 import { waitUntil } from '@vercel/functions';
 import { scheduleBackups, runBackup } from '../server/backups.mjs';
 import { dueStage } from '../server/backup-time.mjs';
-import { sealHook } from '../server/site-hooks.mjs';
+import { openHook, sealHook } from '../server/site-hooks.mjs';
 import { randomBytes } from 'node:crypto';
 import QRCode from 'qrcode';
 import { androidAlert } from '../server/alerts.mjs';
@@ -18,7 +18,7 @@ const idPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const referencePattern = /^[A-Za-z0-9_.:-]{1,100}$/;
 const dashboardActions = ['dashboard-login', 'dashboard-logout', 'dashboard-orders', 'dashboard-alerts', 'dashboard-create',
   'dashboard-link', 'dashboard-confirm', 'dashboard-fail', 'dashboard-recheck', 'dashboard-gmail',
-  'dashboard-site-create', 'dashboard-site-update'];
+  'dashboard-site-read', 'dashboard-site-create', 'dashboard-site-update'];
 
 function payload(req) {
   let data = req.body;
@@ -107,7 +107,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
     try {
       if (action === 'health' && req.method === 'GET') return send(200, { ok: true, paymentsEnabled: process.env.GATEWAY_V2_ENABLED === 'true' });
       if (!dashboard && !['create', 'status', 'verify', 'checkout', 'android', 'gmail-push', 'confirm', 'fail', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');
-      const read = ['cron', 'status', 'dashboard-orders', 'dashboard-alerts', 'dashboard-gmail'].includes(action);
+      const read = ['dashboard-site-read', 'cron', 'status', 'dashboard-orders', 'dashboard-alerts', 'dashboard-gmail'].includes(action);
       if (req.method !== (read ? 'GET' : 'POST')) throw problem(405, 'Method not allowed');
       const { autoConfirm, gmailAutoConfirm } = verificationModes();
       if (action === 'android' && !autoConfirm) return send(200, { result: 'ignored', reason: 'android_disabled' });
@@ -127,7 +127,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       }
       const enabled = process.env.GATEWAY_V2_ENABLED === 'true';
       if (!deps.dbConfigured() || (!enabled && !['dashboard-orders', 'dashboard-alerts', 'dashboard-gmail', 'cron',
-        'dashboard-site-create', 'dashboard-site-update'].includes(action))) {
+        'dashboard-site-read', 'dashboard-site-create', 'dashboard-site-update'].includes(action))) {
         throw problem(503, 'Gateway setup incomplete');
       }
       const settings = deps.readSettings();
@@ -145,6 +145,17 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         return send(200, { ...orderList(orders, req.query, now), paymentsEnabled: enabled,
           sites: Object.values(sites ?? {}).map(siteView), deviceId: process.env.ANDROID_DEVICE_ID || null });
       }
+      if (action === 'dashboard-site-read') {
+        const id = req.query.id;
+        if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) throw problem(400, 'Invalid website');
+        const site = await store.site(id);
+        if (!site) throw problem(404, 'Website not found');
+        if (site.hook?.enabled) {
+          try { openHook(site); }
+          catch { throw problem(409, 'Stored secret unreadable. Re-enter the website signing secret.'); }
+        }
+        return send(200, { site: siteView(site) });
+      }
       if (action === 'dashboard-site-create') {
         const details = siteDetails(payload(req));
         const id = randomBytes(16).toString('hex');
@@ -160,8 +171,22 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
           if (!current) throw problem(404, 'Website not found');
           update.sealed = sealHook(current.id, current.origin, data.signingSecret);
         }
+        const isHook = ['webhook', 'webhook-off'].includes(update.operation);
+        if (isHook) update.revision ??= randomBytes(16).toString('hex');
         const apiKey = update.operation === 'rotate' ? newSiteKey(update.id) : null;
         const site = await store.updateSite({ ...update, ...(apiKey && { keyHash: digest(apiKey) }) });
+        if (isHook) {
+          const saved = await store.site(update.id);
+          if (saved?.hook?.revision !== update.revision || saved.hook.enabled !== (update.operation === 'webhook') ||
+              saved.hook.sealed !== site.hook.sealed) {
+            throw problem(409, 'Save could not be confirmed. Check saved status before retrying.');
+          }
+          if (saved.hook.enabled) {
+            try { openHook(saved); }
+            catch { throw problem(409, 'Stored secret unreadable. Re-enter the website signing secret.'); }
+          }
+          return send(200, { site: siteView(saved) });
+        }
         return send(200, { site: siteView(site), ...(apiKey && { apiKey }) });
       }
       if (action === 'dashboard-link') return send(200, await paymentInstructions(await getOrder(store, payload(req).id), settings));

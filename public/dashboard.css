@@ -265,3 +265,8 @@ body:has(dialog[open]) { overflow: hidden; }
 #hook-form .heading-actions { flex-wrap: wrap; }
 #hook-form input { width: 100%; min-width: 0; }
 #copy-hook-url { justify-self: start; }
+
+.site-list .heading-actions, #hook-form .heading-actions {display:flex;flex-wrap:wrap;gap:8px}
+#hook-form .heading-actions button {white-space:normal;flex:1 1 120px}
+#site-result {color:#086343;background:#e1f8ed;border-radius:10px;padding:12px;overflow-wrap:anywhere}
+#hook-status {overflow-wrap:anywhere}

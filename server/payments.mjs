@@ -126,14 +126,14 @@ export function paymentStore(settings, db = { get, transaction }) {
       });
       return site;
     },
-    async updateSite({ id, operation, keyHash, sealed }) {
+    async updateSite({ id, operation, keyHash, sealed, revision }) {
       const result = await db.transaction(ROOT + '/sites/' + id, site => {
         if (!site) throw problem(404, 'Website not found');
-        if (operation === 'webhook-off') return { ...site, hook: { ...site.hook, enabled: false } };
+        if (operation === 'webhook-off') return { ...site, hook: { ...site.hook, enabled: false, revision } };
         if (operation === 'webhook') {
           const value = sealed || site.hook?.sealed;
           if (!value) throw problem(400, 'A signing secret is required');
-          return { ...site, hook: { enabled: true, sealed: value } };
+          return { ...site, hook: { enabled: true, sealed: value, revision } };
         }
         return operation === 'rotate' ? { ...site, keyHash } : { ...site, active: operation === 'enable' };
       });

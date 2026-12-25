@@ -667,6 +667,17 @@ test('dashboard configures isolated website hooks without per-site environment v
     assert.equal((await post('dashboard-site-update', data)).status, 400);
     const update = await post('dashboard-site-update', { ...data, signingSecret: keys[i] });
     assert.equal(update.json.site.webhookEnabled, true);
+    assert.match(update.json.site.webhookRevision, /^[a-f0-9]{32}$/);
+    const read = () => request(handler, 'dashboard-site-read', 'GET', { headers, id: site.id });
+    assert.equal((await request(handler, 'dashboard-site-read', 'GET', { id: site.id })).status, 401);
+    assert.deepEqual((await read()).json.site, update.json.site);
+    assert.equal('hook' in update.json.site, false);
+    assert.equal((await post('dashboard-site-update', { ...data, revision: ['a'.repeat(32)] })).status, 400);
+    const original = store.site;
+    store.site = async id => ({ ...await original(id), hook: { enabled: true, sealed: 'broken' } });
+    assert.equal((await read()).status, 409);
+    assert.equal((await post('dashboard-site-update', data)).status, 409);
+    store.site = original;
     assert.equal(JSON.stringify(update.json).includes(keys[i]), false);
     assert.equal(JSON.stringify(await store.site(site.id)).includes(keys[i]), false);
     const { order } = await store.create({ ...orderInput('order' + i), source: 'storefront', siteId: site.id });

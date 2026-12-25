@@ -90,6 +90,7 @@
             </form>
             <section class="panel documentation" aria-labelledby="managed-sites-title">
               <h2 id="managed-sites-title">Connected websites</h2>
+              <p id="site-result" role="status" hidden></p>
               <p id="sites-empty">No websites added yet.</p>
               <ul id="site-list" class="site-list"></ul>
               <p id="site-list-error" class="error" role="alert" hidden></p>
@@ -259,9 +260,11 @@
         <button type="button" class="secondary" id="copy-hook-secret">Copy secret</button>
       </div>
       <p class="hint">Use the same secret on the website server. Copy a new secret before saving. It cannot be displayed again.</p>
+      <p id="hook-status" class="hint" role="status" aria-live="polite"></p>
       <p id="hook-error" class="error" role="alert" hidden></p>
       <div class="heading-actions">
-        <button type="submit" class="primary">Save &amp; enable</button>
+        <button id="save-hook" type="submit" class="primary">Save &amp; enable</button>
+        <button type="button" class="secondary" id="read-hook">Check saved status</button>
         <button type="button" id="disable-hook" class="secondary">Disable webhook</button>
       </div>
     </form>

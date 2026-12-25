@@ -34,7 +34,11 @@ export function siteDetails(data) {
 export function siteUpdate(data) {
   if (typeof data.id !== 'string' || !siteIdPattern.test(data.id) ||
       !['rotate', 'disable', 'enable', 'webhook', 'webhook-off'].includes(data.operation)) throw problem(400, 'Invalid website update');
-  return { id: data.id, operation: data.operation };
+  const hook = ['webhook', 'webhook-off'].includes(data.operation);
+  if (hook && data.revision !== undefined && (typeof data.revision !== 'string' || !/^[a-f0-9]{32}$/.test(data.revision))) {
+    throw problem(400, 'Invalid webhook save ID');
+  }
+  return { id: data.id, operation: data.operation, ...(hook && data.revision && { revision: data.revision }) };
 }
 
 export function siteReturnUrl(value, site) {
@@ -47,5 +51,5 @@ export function siteReturnUrl(value, site) {
 
 export function siteView({ id, name, origin, active, hook }) {
   return { id, name, origin, active, webhookUrl: origin + '/api/payment-webhook',
-    webhookEnabled: Boolean(hook?.enabled), webhookConfigured: Boolean(hook?.sealed) };
+    webhookRevision: hook?.revision ?? null, webhookEnabled: Boolean(hook?.enabled), webhookConfigured: Boolean(hook?.sealed) };
 }

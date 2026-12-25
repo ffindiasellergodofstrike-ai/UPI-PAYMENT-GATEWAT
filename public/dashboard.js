@@ -13,13 +13,13 @@ let toastTimer;
 let selected;
 let siteSnapshot = '';
 
-async function request(action, { data, query, key } = {}) {
+async function request(action, { data, query, key, signal } = {}) {
   const headers = {};
   if (data) headers['content-type'] = 'application/json';
   if (key) headers['idempotency-key'] = key;
   const response = await fetch('/api/gateway?' + new URLSearchParams({ action, ...query }), {
     method: data ? 'POST' : 'GET', body: data ? JSON.stringify(data) : undefined,
-    credentials: 'same-origin', cache: 'no-store', headers
+    credentials: 'same-origin', cache: 'no-store', headers, signal
   });
   const body = await response.json();
   if (!response.ok) throw Object.assign(new Error(body.error || 'Request failed'), { status: response.status });
@@ -45,6 +45,7 @@ function loginVisible(show) {
     $('order-details-modal').close();
     $('site-key-modal').close();
     $('hook-modal').close();
+    showMessage('site-result');
     $('site-key-value').value = '';
     $('site-list').replaceChildren();
     siteSnapshot = '';
@@ -283,6 +284,7 @@ function openHookSettings(site) {
     : 'Paste the existing website secret (32–256 characters) or generate one.';
   $('disable-hook').hidden = !site.webhookEnabled;
   showMessage('hook-error');
+  showMessage('hook-status', hookStatus(site));
   $('hook-modal').showModal();
 }
 
@@ -290,25 +292,85 @@ $('close-hook').onclick = () => $('hook-modal').close();
 $('hook-modal').addEventListener('close', () => $('hook-form').reset());
 $('copy-hook-url').onclick = () => copy($('hook-url').value);
 $('generate-hook').onclick = () => {
+  showMessage('hook-error');
+  showMessage('hook-status', 'New secret generated. Copy it before saving.');
   $('hook-secret').value = Array.from(crypto.getRandomValues(new Uint8Array(32)),
     byte => byte.toString(16).padStart(2, '0')).join('');
 };
 $('copy-hook-secret').onclick = () => {
-  if ($('hook-secret').value) void copy($('hook-secret').value);
+  if ($('hook-secret').value) {
+    navigator.clipboard.writeText($('hook-secret').value).then(() => showMessage('hook-status', 'Secret copied. Save it on the website server.'))
+      .catch(() => showMessage('hook-error', 'Copy failed. Check clipboard permission.'));
+  }
   else showMessage('hook-error', 'Enter or generate a secret to copy.');
 };
 
-async function saveHook(data) {
-  await request('dashboard-site-update', { data });
-  $('hook-modal').close();
-  toast(data.operation === 'webhook' ? 'Webhook saved' : 'Webhook disabled');
-  await refresh();
+function hookStatus(site) {
+  if (site.webhookEnabled) return site.active ? 'Webhook enabled' : 'Webhook saved, website disabled';
+  return site.webhookConfigured ? 'Webhook disabled' : 'No signing secret saved';
 }
-onSubmit('hook-form', 'hook-error', data => saveHook({ ...data, operation: 'webhook' }));
-$('disable-hook').onclick = () => {
-  void saveHook({ id: $('hook-form').elements.id.value, operation: 'webhook-off' })
-    .catch(error => showMessage('hook-error', error.message));
-};
+
+let hookBusy = false;
+$('hook-modal').addEventListener('cancel', event => { if (hookBusy) event.preventDefault(); });
+
+async function hookAction(operation) {
+  if (hookBusy) return;
+  const form = $('hook-form');
+  const id = form.elements.id.value;
+  const read = operation === 'read';
+  const revision = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, '0')).join('');
+  const data = { id, operation, revision };
+  if (operation === 'webhook') data.signingSecret = $('hook-secret').value;
+  const check = () => request('dashboard-site-read', { query: { id }, signal: AbortSignal.timeout(10000) });
+  hookBusy = true;
+  const controls = $('hook-modal').querySelectorAll('button, input');
+  controls.forEach(el => { el.disabled = true; });
+  $('save-hook').textContent = read ? 'Save & enable' : 'Saving…';
+  showMessage('hook-error');
+  showMessage('hook-status', read ? 'Reading saved settings…' : 'Saving and checking the database…');
+  try {
+    let result;
+    try {
+      result = read ? await check() : await request('dashboard-site-update', { data, signal: AbortSignal.timeout(18000) });
+    } catch (error) {
+      if (read || (error.status && error.status < 500)) throw error;
+      showMessage('hook-status', 'Response interrupted. Checking the saved version…');
+      result = await check();
+    }
+    const site = result.site;
+    if (site?.id !== id || (!read && (site.webhookRevision !== revision ||
+        site.webhookEnabled !== (operation === 'webhook')))) {
+      throw new Error('Could not confirm this save. Keep your secret and check saved status before retrying.');
+    }
+    if (!state.signedIn || !$('hook-modal').open) return;
+    ++state.refresh;
+    renderSites(JSON.parse(siteSnapshot).map(item => item.id === id ? site : item));
+    const message = site.name + ' · ' + hookStatus(site);
+    if (read) {
+      $('disable-hook').hidden = !site.webhookEnabled;
+      $('hook-secret').required = !site.webhookConfigured;
+      showMessage('hook-status', 'Database: ' + message + '. Unsaved input is unchanged.');
+      return;
+    }
+    $('hook-modal').close();
+    showMessage('site-result', 'Saved and verified · ' + message);
+    toast(message);
+  } catch (error) {
+    showMessage('hook-status');
+    showMessage('hook-error', error.status === 401 ? 'Session expired. Sign in again before saving.'
+      : ['TimeoutError', 'AbortError', 'TypeError', 'SyntaxError'].includes(error.name)
+        ? 'No confirmation received. Keep your secret and check saved status when connected.' : error.message);
+    $('hook-error').scrollIntoView({ block: 'nearest' });
+  } finally {
+    controls.forEach(el => { el.disabled = false; });
+    $('save-hook').textContent = 'Save & enable';
+    hookBusy = false;
+  }
+}
+$('hook-form').onsubmit = event => { event.preventDefault(); void hookAction('webhook'); };
+$('disable-hook').onclick = () => void hookAction('webhook-off');
+$('read-hook').onclick = () => void hookAction('read');
 
 function showSiteKey({ site, apiKey }) {
   if (!state.signedIn || !apiKey) return;
@@ -561,7 +623,7 @@ for (const item of document.querySelectorAll('[data-page]')) {
 $('observer-origin').textContent = location.origin;
 $('api-example').textContent = [
   "curl -X POST '" + location.origin + "/api/gateway?action=create' \\",
-  '  -H "Authorization: Bearer $GATEWAY_API_KEY" \\',
+  '  -H "Authorization: Bearer $WEBSITE_API_KEY" \\',
   "  -H 'Idempotency-Key: A-1234' \\",
   "  -H 'Content-Type: application/json' \\",
   '  -d \'{"reference":"A-1234","amount":"550.00","currency":"INR","customer":{"name":"Test Customer","mobile":"+919876543210","email":"customer@example.com"}}\''
@@ -569,7 +631,7 @@ $('api-example').textContent = [
 $('copy-example').addEventListener('click', () => copy($('api-example').textContent));
 $('verify-api-example').textContent = [
   "curl -X POST '" + location.origin + "/api/gateway?action=verify' \\",
-  '  -H "Authorization: Bearer $GATEWAY_API_KEY" \\',
+  '  -H "Authorization: Bearer $WEBSITE_API_KEY" \\',
   "  -H 'Content-Type: application/json' \\",
   '  -d \'{"id":"GWP00000000000101","reference":"A-1234","payableAmount":"550.00","currency":"INR"}\''
 ].join('\n');
