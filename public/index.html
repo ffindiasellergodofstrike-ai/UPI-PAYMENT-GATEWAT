@@ -79,7 +79,7 @@
         </section>
 
         <section id="sites-page" hidden>
-          <div class="page-heading"><div><h1>Websites</h1><p>Connect each website using its own server API key.</p></div></div>
+          <div class="page-heading"><div><h1>Websites</h1><p>Create a website key, then choose Webhook to set up signed payment notifications.</p></div></div>
           <div class="developer-grid">
             <form id="site-form" class="panel documentation site-form">
               <h2>Add a website</h2>
@@ -220,7 +220,7 @@
         <label>Email<input name="customerEmail" type="email" autocomplete="email" maxlength="254"></label>
         <p class="hint">Fill all three fields when adding a customer.</p>
       </fieldset>
-      <p class="hint">The QR and its reserved amount expire together after five minutes.</p>
+      <p class="hint">The QR expires after five minutes. Pay the exact amount shown.</p>
       <button type="submit" class="primary">Create payment link</button>
     </form>
     <section id="link-result" hidden>
@@ -230,7 +230,7 @@
     </section>
     <form id="verify-form" hidden>
       <p id="verify-context"></p>
-      <label>Amount received in Paytm (INR)<input name="verifiedAmount" required inputmode="decimal" placeholder="550.30"></label>
+      <label>Amount received in Paytm (INR)<input name="verifiedAmount" required inputmode="decimal" placeholder="550.00"></label>
       <label>Paytm / bank UTR<input name="reference" required inputmode="numeric" pattern="[0-9]{12}" maxlength="12" placeholder="12-digit UTR"></label>
       <p class="hint">Use the amount and UTR from your Paytm Business transaction record.</p>
       <button type="submit" class="primary">Verify payment</button>
@@ -245,6 +245,26 @@
   <dialog id="order-details-modal" aria-labelledby="order-details-title">
     <header class="dialog-header"><h2 id="order-details-title">Payment details</h2><button type="button" class="secondary" id="close-details" aria-label="Close payment details">×</button></header>
     <dl id="order-details-list" class="details-list"></dl>
+  </dialog>
+  <dialog id="hook-modal" aria-labelledby="hook-title">
+    <header class="dialog-header"><h2 id="hook-title">Payment webhook</h2><button type="button" class="secondary" id="close-hook" aria-label="Close webhook settings">×</button></header>
+    <form id="hook-form">
+      <input name="id" type="hidden">
+      <label>Webhook URL<input id="hook-url" readonly></label>
+      <button type="button" class="secondary" id="copy-hook-url">Copy URL</button>
+      <label>Signing secret<input type="password" name="signingSecret" id="hook-secret" minlength="32" maxlength="256" autocomplete="new-password" spellcheck="false"></label>
+      <p class="hint" id="hook-note"></p>
+      <div class="heading-actions">
+        <button type="button" class="secondary" id="generate-hook">Generate secret</button>
+        <button type="button" class="secondary" id="copy-hook-secret">Copy secret</button>
+      </div>
+      <p class="hint">Use the same secret on the website server. Copy a new secret before saving. It cannot be displayed again.</p>
+      <p id="hook-error" class="error" role="alert" hidden></p>
+      <div class="heading-actions">
+        <button type="submit" class="primary">Save &amp; enable</button>
+        <button type="button" id="disable-hook" class="secondary">Disable webhook</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="site-key-modal" aria-labelledby="site-key-title">
     <header class="dialog-header"><h2 id="site-key-title">Website API key</h2><button type="button" class="secondary" id="close-site-key" aria-label="Close website API key">×</button></header>

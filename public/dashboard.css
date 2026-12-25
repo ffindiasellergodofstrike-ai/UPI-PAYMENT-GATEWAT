@@ -260,3 +260,8 @@ body:has(dialog[open]) { overflow: hidden; }
   .filters input { flex-basis: 100%; }
   .filters select { flex: 1; min-width: 0; }
 }
+
+#hook-form { display: grid; gap: 14px; margin-top: 16px; }
+#hook-form .heading-actions { flex-wrap: wrap; }
+#hook-form input { width: 100%; min-width: 0; }
+#copy-hook-url { justify-self: start; }

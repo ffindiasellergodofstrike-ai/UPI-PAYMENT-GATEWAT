@@ -9,7 +9,7 @@ Gateway origin `https://upigateway-eta.vercel.app`. Routes and examples describe
 3. For gateway-hosted checkout, redirect to `checkoutUrl`. You can pass `returnUrl` on your registered origin. After payment the link back includes `gateway_order_id`. Use that value as a lookup reference and verify the result on the storefront backend.
 4. For merchant-hosted checkout, render the supplied `qr`, `upiUri`, exact `payableAmount` and expiry on your own page. Poll the gateway from the storefront server and return only the relevant state to the customer. Never put the website key in browser code. Verify the order ID, storefront reference, exact amount and currency before fulfilling once.
 
-Send the website key as `Authorization: Bearer <key>`. The legacy `GATEWAY_API_KEY` remains available to existing integrations and has no access to registered websites' orders. Registered websites can poll status or use `verify`. ShopGarena can also receive a dedicated signed webhook for its checkout references. All JSON endpoints use `Content-Type: application/json` for bodies. The gateway rejects payloads above its 16,384-character JSON limit.
+Send the website key as `Authorization: Bearer <key>`. The legacy `GATEWAY_API_KEY` remains available to existing integrations and has no access to registered websites' orders. Registered websites can enable signed webhooks, poll status or use `verify`. ShopGarena can also receive a dedicated signed webhook for its checkout references. All JSON endpoints use `Content-Type: application/json` for bodies. The gateway rejects payloads above its 16,384-character JSON limit.
 
 ## Create a payment
 
@@ -37,7 +37,7 @@ curl -X POST 'https://upigateway-eta.vercel.app/api/gateway?action=create' \
 | Field | Format |
 |---|---|
 | `reference` | Website A order reference of 1–100 ASCII letters, digits, underscores, hyphens, dots or colons. Use an internal order reference. |
-| `amount` | INR decimal string from `"1.00"` to `"99999.99"`, with up to two decimal places |
+| `amount` | INR decimal string from `"1.00"` to `"100000.00"`, with up to two decimal places |
 | `currency` | `INR`; defaults to INR |
 | `returnUrl` | Optional HTTPS return destination on the registered website's exact origin. Used by gateway-hosted checkout. |
 | `customer.name` | Unicode name, up to 100 characters |
@@ -54,8 +54,9 @@ Example response
 {
   "id": "8bff2711-1c81-4fcb-9e46-e21f1f56aa10",
   "reference": "A-550",
+  "gatewayReference": "GWP00000000000101",
   "requestedAmount": "550.00",
-  "payableAmount": "550.34",
+  "payableAmount": "550.00",
   "currency": "INR",
   "createdAt": 1796188200000,
   "expiresAt": 1796188500000,
@@ -64,7 +65,7 @@ Example response
   "succeededAt": null,
   "status": "pending",
   "checkoutUrl": "https://upigateway-eta.vercel.app/checkout.html#<order-id>.<checkout-token>",
-  "upiUri": "upi://pay?pa=merchant%40paytm&pn=Example%20Merchant&am=550.34&cu=INR&tn=Order%20<order-id>",
+  "upiUri": "upi://pay?pa=merchant%40paytm&pn=Example%20Merchant&am=550.00&cu=INR&tn=Order%20GWP00000000000101&tr=GWP00000000000101",
   "qr": "data:image/png;base64,<image>",
   "customer": {
     "name": "Test Customer",
@@ -74,9 +75,9 @@ Example response
 }
 ```
 
-All timestamps are Unix milliseconds. A new QR has a five-minute expiry. During that window, an active pending order includes `qr` and `upiUri`. An expired link can still show status. At most 99 whole-rupee decimal offsets are available for the same price at once. If they are occupied, create returns HTTP 409. For a request of ₹550.00 the payable range is ₹550.01 to ₹550.99.
+All timestamps are Unix milliseconds. A new QR has a five-minute expiry. During that window, an active pending order includes `qr` and `upiUri`. An expired link can still show status. New orders have equal requested and payable amounts, including any fractional amount explicitly requested.
 
-The gateway reserves the exact payable amount atomically until the order succeeds or the QR expires, whichever occurs first. A signed Android credit can confirm a single matching reservation by exact amount and timestamp, including when the amount was used by an earlier order. The matching window includes the reservation start and ends immediately before release. The gateway deduplicates Android notification IDs and checks any supplied UTR. An alert with only a rounded timestamp that crosses a reservation boundary can require review. A queued event from within the original window can still arrive later.
+Multiple orders can share the same amount. Auto-confirmation requires a matching GWP ID, receiving account, exact amount and payment window. Notifications without the GWP ID cannot auto-confirm. Keep the original payable amount for outstanding orders created before the change.
 
 ## Read payment status
 
@@ -102,20 +103,20 @@ A successful order's `verification` indicates the evidence source, such as `gmai
 
 ## Verify a payment before fulfilment
 
-`POST /api/gateway?action=verify` uses the same merchant bearer credential as create and status. Send values stored by the storefront when it created the gateway order. The `id` request field accepts the UUID or the displayed `gatewayReference`. The `reference` request field remains the original storefront reference. `payableAmount` is the exact amount returned by create, including the assigned paise.
+`POST /api/gateway?action=verify` uses the same merchant bearer credential as create and status. Send values stored by the storefront when it created the gateway order. The `id` request field accepts the UUID or the displayed `gatewayReference`. The `reference` request field remains the original storefront reference. `payableAmount` is the exact amount returned by create, including any requested paise.
 
 ```bash
 curl 'https://upigateway-eta.vercel.app/api/gateway?action=verify' \
   -H "Authorization: Bearer $GATEWAY_API_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"id":"8bff2711-1c81-4fcb-9e46-e21f1f56aa10","reference":"A-1234","payableAmount":"550.30","currency":"INR"}'
+  -d '{"id":"8bff2711-1c81-4fcb-9e46-e21f1f56aa10","reference":"A-1234","payableAmount":"550.00","currency":"INR"}'
 ```
 
 Returns public payment fields and `verified`, which is true only for `succeeded`. An unknown order or an order owned by another integration returns `404`. A mismatched reference or payable amount returns `409`. Poll every five seconds while the customer is paying. Continue checking expired orders when the customer already paid and confirmation is outstanding. Keep the bearer key on your server and fulfil once per gateway order ID.
 
 ## Close an unpaid QR
 
-`POST /api/gateway?action=fail` closes one active pending QR before a storefront starts a replacement order. Use the same bearer credential as create and status and send `{"id":"<gateway-order-id>","reference":"<merchant-reference>"}` for a storefront order. Check the current status first. Closing a referenced QR releases its exact payable amount for reuse immediately. The original order can still settle if a verified receipt identifies that QR and shows a payment entirely before cancellation. Receipts after cancellation or with a time range spanning cancellation cannot confirm a replacement by amount alone. The endpoint refuses confirmed orders and historical orders awaiting verification.
+`POST /api/gateway?action=fail` closes one active pending QR before a storefront starts a replacement order. Use the same bearer credential as create and status and send `{"id":"<gateway-order-id>","reference":"<merchant-reference>"}` for a storefront order. Check the current status first. The original order can still settle if a verified receipt identifies that QR and shows a payment entirely before cancellation. Receipts after cancellation or with a time range spanning cancellation cannot confirm a replacement by amount alone. The endpoint refuses confirmed orders and historical orders awaiting verification.
 
 Closing removes the QR from gateway checkout responses. A customer must not be instructed to pay a closed QR, including any saved image, because a transfer to it can require manual investigation.
 
@@ -125,7 +126,15 @@ Closing removes the QR from gateway checkout responses. A customer must not be i
 
 ## Signed webhooks
 
-Set `MERCHANT_WEBHOOK_URL` and `MERCHANT_WEBHOOK_SECRET` in the gateway. The gateway sends a JSON POST containing `id` (event ID), `type`, `createdAt` and `payment`. The event type is `payment.succeeded`. The `payment` object contains order ID, reference, status, amounts, validation source and timestamps. Customer contact data is available through the authenticated status call.
+For registered storefronts, open **Websites → Webhook**. The gateway builds the endpoint from the registered HTTPS origin plus `/api/payment-webhook`. Use the canonical public domain on port 443. Redirects are blocked.
+
+1. Implement the receiver below on the storefront server. Paste its existing signing secret into the dashboard, or generate a distinct secret and copy it to that server before saving. Use 32–256 characters. Keep the website API key separate.
+2. Select **Save & enable**. Changes take effect immediately for orders created through that website's API key. Dashboard-created links are separate. No gateway environment changes or rebuilds are required per website.
+3. Return a 2xx response after processing. Deduplicate by event ID. A retry uses the current signing secret for the same site. Disable stops new events and prevents queued site deliveries while disabled. Pending deliveries can retry after re-enabling within the retry limit.
+
+Secrets are encrypted in Firebase using a per-site key derived from the existing `GATEWAY_SIGNING_SECRET`. If that master secret changes, re-enter each website secret. The dashboard never returns stored signing secrets. Site settings override legacy ShopGarena routing for that registration, including explicit disable. Existing registrations without dashboard settings retain their previous behavior.
+
+For direct merchant orders, set `MERCHANT_WEBHOOK_URL` and `MERCHANT_WEBHOOK_SECRET` in the gateway. The gateway sends a JSON POST containing `id` (event ID), `type`, `createdAt` and `payment`. The event type is `payment.succeeded`. The `payment` object contains order ID, reference, status, amounts, validation source and timestamps. Customer contact data is available through the authenticated status call.
 
 Configure ShopGarena separately with `SHOP_PAYMENT_WEBHOOK_URL` and a dedicated `SHOP_PAYMENT_WEBHOOK_SECRET` shared with its backend. ShopGarena checkout references qualify when created by its legacy shop key or a registered storefront whose origin matches the endpoint origin. `SHOP_PAYMENT_WEBHOOK_SITE_ORIGINS` can add comma-separated HTTPS origins for registered aliases. ShopGarena events use the dedicated endpoint and secret. Other registered websites and the legacy merchant retain their existing delivery rules.
 
@@ -159,14 +168,14 @@ Pass the untouched request body as a Buffer. Validate the event type and find th
 
 | Route | Request and access |
 |---|---|
-| `POST /api/gateway?action=confirm` | Admin bearer `GATEWAY_ADMIN_KEY`, JSON `{"id":"<order ID>","reference":"<12-digit UTR>","verifiedAmount":"550.34"}`. When present, `verifiedAmount` must match the order. Check the amount and receiving account in Paytm or bank records before confirming. |
+| `POST /api/gateway?action=confirm` | Admin bearer `GATEWAY_ADMIN_KEY`, JSON `{"id":"<order ID>","reference":"<12-digit UTR>","verifiedAmount":"550.00"}`. When present, `verifiedAmount` must match the order. Check the amount and receiving account in Paytm or bank records before confirming. |
 | `POST /api/gateway?action=dashboard-login` | Same-origin JSON `{"key":"<GATEWAY_ADMIN_KEY>"}`, returns an HttpOnly merchant session cookie valid for up to two hours. |
 | `POST /api/gateway?action=dashboard-logout` | Same-origin POST clears the session cookie. |
 | `GET /api/gateway?action=dashboard-orders` | Merchant session. Optional `status`, `search` and one-based `page` query fields. Search includes order references, UTRs and customer fields. |
 | `POST /api/dashboard-export` | Same-origin merchant session. Send JSON with `report` (orders or customers) and `format` (xlsx or csv). Optional `search` and `status` work as for dashboard orders. Include both `from` and `to` as `YYYY-MM-DD` for inclusive order creation dates in IST, or omit both for all retained dates. Returns a file attachment with `X-Export-Count` across all pages. Empty selections return 404. For files over 4.5 MB, narrow the date range and retry. |
 | `POST /api/gateway?action=dashboard-create` | Same-origin merchant session, create payload and `Idempotency-Key` as above. |
 | `POST /api/gateway?action=dashboard-link` | Same-origin merchant session, JSON `{"id":"<order ID>"}`; returns checkout display fields. |
-| `POST /api/gateway?action=dashboard-confirm` | Same-origin merchant session, JSON `{"id":"<order ID>","reference":"<12-digit UTR>","verifiedAmount":"550.34"}`. |
+| `POST /api/gateway?action=dashboard-confirm` | Same-origin merchant session, JSON `{"id":"<order ID>","reference":"<12-digit UTR>","verifiedAmount":"550.00"}`. |
 | `POST /api/gateway?action=dashboard-fail` | Same-origin merchant session, JSON `{"id":"<order ID>"}`; marks an unpaid order failed. |
 | `POST /api/gateway?action=dashboard-recheck` | Same-origin merchant session, JSON `{"id":"<order ID>"}`; rechecks eligible legacy Android evidence. |
 | `GET /api/gateway?action=dashboard-alerts` | Merchant dashboard session. Latest 50 Android results within 48 hours. Returns amounts, payment/phone/server timestamps, match reason and order ID when known. No raw notification text. |

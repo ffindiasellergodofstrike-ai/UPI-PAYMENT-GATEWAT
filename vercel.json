@@ -7,6 +7,10 @@
     "api/gateway.js": {
       "maxDuration": 60
     },
+    "api/gmail-backup.js": {
+      "maxDuration": 60,
+      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "gmail-backups" }]
+    },
     "api/maintenance.js": {
       "maxDuration": 60
     }

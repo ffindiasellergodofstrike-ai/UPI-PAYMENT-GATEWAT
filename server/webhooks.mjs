@@ -1,3 +1,4 @@
+import { hookUrl, openHook, postSiteHook } from './site-hooks.mjs';
 import { mac, secret } from './config.mjs';
 
 const LEASE = 45_000;
@@ -9,25 +10,42 @@ function destination(event, settings) {
     : { url: settings.webhookUrl, key: 'MERCHANT_WEBHOOK_SECRET' };
 }
 
+function routable(event, settings) {
+  return event.destination === 'site' ? Boolean(event.siteId) : Boolean(destination(event, settings).url);
+}
+
 export async function sendEvent(store, settings, id, now = Date.now(), fetcher = fetch) {
-  if (!id || (!settings.webhookUrl && !settings.shopWebhook?.url)) return;
+  if (!id) return;
   const claim = await store.event(id, event => {
-    if (!event || !destination(event, settings).url || event.deliveredAt || event.failedAt ||
+    if (!event || !routable(event, settings) || event.deliveredAt || event.failedAt ||
         event.nextAt > now || event.leaseUntil > now) return;
     return { ...event, attempts: event.attempts + 1, leaseUntil: now + LEASE };
   });
   if (!claim.changed) return;
   const event = claim.value;
-  const target = destination(event, settings);
+
   const timestamp = String(Math.floor(now / 1000));
   const body = JSON.stringify(event.body);
   let delivered = false;
   try {
-    const response = await fetcher(target.url, {
+    const scoped = event.destination === 'site';
+    let url, signingKey;
+    if (scoped) {
+      const site = await store.site(event.siteId);
+      if (!site?.active || site.id !== event.siteId || !site.hook?.enabled) throw new Error('Delivery paused');
+      url = hookUrl(site.origin);
+      signingKey = openHook(site);
+    } else {
+      const target = destination(event, settings);
+      url = target.url;
+      signingKey = secret(target.key);
+    }
+    const post = scoped && fetcher === fetch ? postSiteHook : fetcher;
+    const response = await post(url, {
       method: 'POST', body, redirect: 'error', signal: AbortSignal.timeout(4500),
       headers: {
         'content-type': 'application/json', 'x-gateway-event-id': id, 'x-gateway-timestamp': timestamp,
-        'x-gateway-signature': 'sha256=' + mac(secret(target.key), timestamp + '.' + body)
+        'x-gateway-signature': 'sha256=' + mac(signingKey, timestamp + '.' + body)
       }
     });
     delivered = response.ok;
@@ -46,10 +64,9 @@ export async function sendEvent(store, settings, id, now = Date.now(), fetcher =
 }
 
 export async function retryEvents(store, settings, now = Date.now(), fetcher = fetch) {
-  if (!settings.webhookUrl && !settings.shopWebhook?.url) return;
   const events = await store.outbox();
   const due = Object.entries(events || {}).filter(([, e]) =>
-    e.body.type === 'payment.succeeded' && destination(e, settings).url &&
+    e.body.type === 'payment.succeeded' && routable(e, settings) &&
     !e.deliveredAt && !e.failedAt && e.nextAt <= now && !(e.leaseUntil > now)
   ).sort(([, a], [, b]) => a.nextAt - b.nextAt).slice(0, 12);
   await Promise.allSettled(due.map(([id]) => sendEvent(store, settings, id, now, fetcher)));

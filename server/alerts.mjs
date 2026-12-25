@@ -72,7 +72,6 @@ export function androidAlert(input, device, diagnostic = {}) {
   const amount = parseAmount(text, hindi);
   if (!amount) return reject('not_unique_credit');
   diagnostic.amountPaise = amount;
-  if (amount % 100 === 0) return reject('whole_rupees');
   const time = paytmTime(text);
   if ((hindi && !time) || time === false || (time && time.at > input.postedAt + 60_000)) return reject('invalid_payment_time');
   // A minute-only Hindi copy may be posted well after the English receipt.

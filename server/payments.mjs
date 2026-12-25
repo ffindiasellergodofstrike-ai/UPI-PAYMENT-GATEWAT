@@ -1,3 +1,4 @@
+import { dueStage } from './backup-time.mjs';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { get, transaction } from './database.mjs';
 
@@ -17,7 +18,7 @@ export function amountPaise(value) {
   }
   const [rupees, fraction = ''] = value.split('.');
   const result = Number(rupees) * 100 + Number(fraction.padEnd(2, '0'));
-  if (result < 100 || result > 9_999_999) throw problem(400, 'Amount must be between ₹1.00 and ₹99,999.99');
+  if (result < 100 || result > 10_000_000) throw problem(400, 'Amount must be between ₹1.00 and ₹1,00,000.00');
   return result;
 }
 
@@ -25,29 +26,9 @@ function matchUntil(order) {
   return order.matchUntil ?? order.expiresAt;
 }
 
-function reservationEnd(order) {
-  // Allocation and alert matching close the same window when an amount is released.
-  const expiry = matchUntil(order);
-  return order.status === 'succeeded' && order.succeededAt != null && order.verification !== 'gmail_notification'
-    ? Math.min(expiry, order.succeededAt)
-    : expiry;
-}
-
 function closedEvidenceEnd(order) {
   if (!order.gatewayReference || !Number.isSafeInteger(order.failedAt)) return null;
   return Math.min(matchUntil(order), order.failedAt);
-}
-
-function releaseAt(state, slot) {
-  const order = state.orders[slot.id];
-  if (!order) return slot.releaseAt;
-  // Allocation can finish before the payment-evidence window. Keep the original
-  // window intact so a delayed receipt still belongs to its original reference.
-  if (order.gatewayReference) {
-    if (order.status === 'succeeded' && Number.isSafeInteger(order.succeededAt)) return Math.min(matchUntil(order), order.succeededAt);
-    if (order.status === 'failed') return closedEvidenceEnd(order) ?? reservationEnd(order);
-  }
-  return reservationEnd(order);
 }
 
 function usedBefore(state, order) {
@@ -88,41 +69,23 @@ export function reserve(state, input) {
     if (previous.fingerprint !== input.fingerprint) throw problem(409, 'Idempotency key already used with different input');
     return { state, id: previous.id, created: false };
   }
-  const base = Math.floor(input.amount / 100) * 100;
-  const minimumOffset = Math.max(1, input.amount - base);
-  let payable;
-  for (let i = 0; i <= 99 - minimumOffset; i++) {
-    const offset = minimumOffset + (input.start + i) % (100 - minimumOffset);
-    const amount = base + offset;
-    const slot = state.slots[amount];
-    if (slot && releaseAt(state, slot) > input.now) continue;
-    payable = amount;
-    break;
-  }
-  if (!payable) throw problem(409, 'All amounts for this rupee value are reserved. Try again later.');
-  const referenceRequired = Object.values(state.orders).some(order =>
-    order.account === input.account && order.payablePaise === payable);
   const expiresAt = input.now + CHECKOUT_WINDOW;
+  let number = input.gatewayNumber ?? randomInt(GATEWAY_REFERENCE_SPACE);
   let gatewayReference;
-  if (input.gatewayNumber !== undefined) {
-    let number = input.gatewayNumber;
-    do {
-      gatewayReference = 'GWP' + String(number).padStart(14, '0');
-      number = (number + 1) % GATEWAY_REFERENCE_SPACE;
-    } while (state.gatewayOrders[gatewayReference]);
-    state.gatewayOrders[gatewayReference] = input.id;
-  }
+  do {
+    gatewayReference = 'GWP' + String(number).padStart(14, '0');
+    number = (number + 1) % GATEWAY_REFERENCE_SPACE;
+  } while (state.gatewayOrders[gatewayReference]);
+  state.gatewayOrders[gatewayReference] = input.id;
   state.orders[input.id] = {
-    id: input.id, reference: input.reference, requestedPaise: input.amount, payablePaise: payable,
+    id: input.id, reference: input.reference, requestedPaise: input.amount, payablePaise: input.amount,
     createdAt: input.now, expiresAt, matchUntil: expiresAt,
     status: 'pending', account: input.account, source: input.source ?? 'api',
-    ...(gatewayReference && { gatewayReference }),
-    ...(referenceRequired && { referenceRequired: true }),
+    gatewayReference,
     ...(site && { siteId: site.id, siteName: site.name }),
     ...(input.returnUrl && { returnUrl: input.returnUrl }),
     ...(input.customer && { customer: input.customer })
   };
-  state.slots[payable] = { id: input.id, releaseAt: expiresAt };
   state.idempotency[input.key] = { id: input.id, fingerprint: input.fingerprint };
   return { state, id: input.id, created: true };
 }
@@ -136,7 +99,7 @@ export function paymentStore(settings, db = { get, transaction }) {
       const candidate = {
         ...input, id: randomUUID(), account: settings.account,
         fingerprint: digest(JSON.stringify(identity)),
-        key: digest(input.key), start: randomInt(99), gatewayNumber: randomInt(GATEWAY_REFERENCE_SPACE)
+        key: digest(input.key), gatewayNumber: randomInt(GATEWAY_REFERENCE_SPACE)
       };
       const result = await db.transaction(ROOT, state => {
         const next = reserve(state, candidate);
@@ -144,6 +107,14 @@ export function paymentStore(settings, db = { get, transaction }) {
       });
       const orderId = result.value.idempotency[candidate.key].id;
       return { order: result.value.orders[orderId], created: result.changed };
+    },
+    async claimBackup(id, stage, now) {
+      const result = await db.transaction(ROOT + '/orders/' + id, order => {
+        if (!order || order.account !== settings.account || order.backups?.[stage] ||
+            dueStage(order, now) !== stage) return;
+        return { ...order, backups: { ...order.backups, [stage]: now } };
+      });
+      return result.changed ? result.value : null;
     },
     get(id) { return db.get(ROOT + '/orders/' + id); },
     site(id) { return db.get(ROOT + '/sites/' + id); },
@@ -155,9 +126,15 @@ export function paymentStore(settings, db = { get, transaction }) {
       });
       return site;
     },
-    async updateSite({ id, operation, keyHash }) {
+    async updateSite({ id, operation, keyHash, sealed }) {
       const result = await db.transaction(ROOT + '/sites/' + id, site => {
         if (!site) throw problem(404, 'Website not found');
+        if (operation === 'webhook-off') return { ...site, hook: { ...site.hook, enabled: false } };
+        if (operation === 'webhook') {
+          const value = sealed || site.hook?.sealed;
+          if (!value) throw problem(400, 'A signing secret is required');
+          return { ...site, hook: { enabled: true, sealed: value } };
+        }
         return operation === 'rotate' ? { ...site, keyHash } : { ...site, active: operation === 'enable' };
       });
       return result.value;
@@ -271,7 +248,7 @@ export function paymentStore(settings, db = { get, transaction }) {
           }
         };
         remove(state.alerts, event => event.at < now - 2 * DAY);
-        remove(state.slots, slot => releaseAt(state, slot) <= now);
+        remove(state.slots, slot => slot.releaseAt <= now); // Legacy QR reservations only
         remove(state.outbox, event => (event.deliveredAt || event.failedAt || Infinity) < now - 30 * DAY);
         const protectedOrders = new Set(Object.values(state.outbox).map(event => event.body.payment.id));
         remove(state.orders, order =>
@@ -288,6 +265,20 @@ export function paymentStore(settings, db = { get, transaction }) {
   };
 }
 
+// Amounts can repeat concurrently. Only a GWP reference identifies a checkout.
+function matchPayment(state, reference, alert, settings, start, end) {
+  if (!gatewayReferencePattern.test(reference)) {
+    return { result: 'unmatched', reason: 'gateway_reference_required' };
+  }
+  const order = state.orders[state.gatewayOrders[reference]];
+  if (!order || order.gatewayReference !== reference || order.account !== settings.account ||
+      (alert.orderId && alert.orderId !== order.id) || order.payablePaise !== alert.amountPaise ||
+      start >= matchUntil(order) || end < order.createdAt) {
+    return { result: 'unmatched', reason: 'no_matching_reservation' };
+  }
+  return { order };
+}
+
 function applyAlert(state, alert, settings, now) {
   const start = alert.occurredAt;
   const end = start + (alert.precisionMs || 1) - 1;
@@ -297,21 +288,11 @@ function applyAlert(state, alert, settings, now) {
   if (alert.source === 'gmail' && alert.paytmReceiptId) {
     return applyPaytmReceipt(state, alert, settings, now, start, end);
   }
-  const candidates = Object.values(state.orders).filter(order =>
-    order.account === settings.account && order.payablePaise === alert.amountPaise &&
-    start < matchUntil(order) && end >= order.createdAt && (!alert.orderId || order.id === alert.orderId) &&
-    (!alert.gatewayReference || order.gatewayReference === alert.gatewayReference)
-  );
-  if (candidates.length !== 1) return candidates.length
-    ? { result: 'ambiguous', reason: 'multiple_reservations' }
-    : { result: 'unmatched', reason: 'no_matching_reservation' };
-  const [order] = candidates;
-  if (order.referenceRequired && !alert.orderId && !alert.gatewayReference) {
-    return { result: 'unmatched', reason: 'gateway_reference_required_after_reuse', orderId: order.id };
-  }
+  const match = matchPayment(state, alert.gatewayReference, alert, settings, start, end);
+  if (!match.order) return match;
+  const { order } = match;
   const closedAt = order.status === 'failed' ? closedEvidenceEnd(order) : null;
-  if (order.status === 'failed' && (order.gatewayReference || alert.source === 'gmail') &&
-      (closedAt === null || start >= closedAt || (!alert.orderId && !alert.gatewayReference))) {
+  if (order.status === 'failed' && (closedAt === null || start >= closedAt)) {
     return { result: 'unmatched', reason: 'closed_order', orderId: order.id };
   }
   const referenceKey = alert.reference && digest(alert.reference);
@@ -326,20 +307,12 @@ function applyAlert(state, alert, settings, now) {
     order.reviewReason = 'reservation_boundary';
     return { result: 'ambiguous', reason: 'reservation_boundary', orderId: order.id };
   }
-  if (alert.source === 'gmail' && !alert.orderId && !alert.gatewayReference && alert.postTimeOnly && usedBefore(state, order)) {
-    return { result: 'ambiguous', reason: 'reused_amount', orderId: order.id };
-  }
-  if (alert.source === 'android' && order.status !== 'succeeded' && alert.postTimeOnly && !alert.orderId && !alert.gatewayReference &&
-      Object.values(state.orders).some(previous => previous.account === order.account && previous.payablePaise === alert.amountPaise &&
-        previous.createdAt < order.createdAt && previous.verification === 'gmail_notification' && previous.succeededAt >= now - DAY)) {
-    return { result: 'unmatched', reason: 'payment_time_required_after_email_confirmation', orderId: order.id };
-  }
   const androidConfirmed = alert.source === 'android' && settings.autoConfirm;
-  const gmailConfirmed = alert.source === 'gmail' && settings.gmailAutoConfirm && (alert.orderId || alert.gatewayReference) && alert.reference;
+  const gmailConfirmed = alert.source === 'gmail' && settings.gmailAutoConfirm && alert.reference;
   if (!androidConfirmed && !gmailConfirmed) {
     if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
     return { result: 'unmatched', reason: alert.source === 'gmail' && settings.gmailAutoConfirm
-      ? 'gateway_reference_required' : 'auto_confirmation_disabled', orderId: order.id };
+      ? 'transaction_reference_required' : 'auto_confirmation_disabled', orderId: order.id };
   }
   if (alert.reference) {
     state.references[referenceKey] = { id: order.id, at: now };
@@ -359,24 +332,9 @@ function applyPaytmReceipt(state, alert, settings, now, start, end) {
   const previous = state.references[receiptKey];
   if (previous) return { result: 'duplicate', orderId: previous.id };
 
-  let candidates;
-  const matches = order => order && order.account === settings.account && order.payablePaise === alert.amountPaise &&
-    start < matchUntil(order) && end >= order.createdAt;
-  if (/^mob[a-z0-9]{10,40}$/.test(alert.paytmReceiptId)) {
-    // Older links lack a gateway reference. Count all overlapping reservations before falling back to amount.
-    candidates = Object.values(state.orders).filter(matches);
-    if (candidates.length === 1 && candidates[0].gatewayReference) {
-      return { result: 'unmatched', reason: 'gateway_reference_required' };
-    }
-  } else {
-    const order = state.orders[state.gatewayOrders[alert.paytmReceiptId.toUpperCase()]];
-    candidates = matches(order) ? [order] : [];
-  }
-  if (candidates.length !== 1) return candidates.length
-    ? { result: 'ambiguous', reason: 'multiple_reservations' }
-    : { result: 'unmatched', reason: 'no_matching_reservation' };
-
-  const [order] = candidates;
+  const match = matchPayment(state, alert.paytmReceiptId.toUpperCase(), alert, settings, start, end);
+  if (!match.order) return match;
+  const { order } = match;
   const closedAt = order.status === 'failed' ? closedEvidenceEnd(order) : null;
   if (order.status === 'failed' && (closedAt === null || start >= closedAt)) {
     return { result: 'unmatched', reason: 'closed_order', orderId: order.id };
@@ -399,16 +357,19 @@ function complete(state, order, verification, now, settings) {
   order.status = 'succeeded';
   order.verification = verification;
   delete order.reviewReason;
-  const shopOrder = /^GS:ORDNUM\d{20}:[\w-]+:\d{5,15}$/.test(order.reference) && (
+  const site = order.siteId && state.sites[order.siteId];
+  const siteDelivery = order.source === 'storefront' && site?.active && site.hook?.enabled;
+  const shopOrder = !site?.hook && /^GS:ORDNUM\d{20}:[\w-]+:\d{5,15}$/.test(order.reference) && (
     order.source === 'garena-shop' ||
     (order.source === 'storefront' && order.siteId &&
       settings.shopWebhook?.origins.has(state.sites[order.siteId]?.origin)));
   const shopDelivery = shopOrder && settings.shopWebhook;
-  if (!shopDelivery && (!settings.webhookUrl || order.source === 'garena-shop' || order.siteId)) return null;
+  if (!siteDelivery && !shopDelivery && (!settings.webhookUrl || order.source === 'garena-shop' || order.siteId)) return null;
   const type = 'payment.succeeded';
   const id = digest(order.id + ':' + type);
   state.outbox[id] = {
     createdAt: now, attempts: 0, nextAt: now,
+    ...(siteDelivery && { destination: 'site', siteId: site.id }),
     ...(shopDelivery && { destination: 'shop' }),
     body: { id, type, createdAt: now, payment: view(order, now) }
   };

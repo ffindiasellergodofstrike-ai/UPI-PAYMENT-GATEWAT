@@ -1,3 +1,4 @@
+import { runBackup, scheduleBackups } from '../server/backups.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { gateway } from '../api/gateway.js';
@@ -62,16 +63,18 @@ function snapshot(amount, overrides = {}) {
 }
 
 const paidAlert = (order, overrides = {}) => ({
-  source: 'android', eventId: 'device:event-1', reference: null, amountPaise: order.payablePaise,
+  source: 'android', gatewayReference: order.gatewayReference, eventId: 'device:event-1', reference: null, amountPaise: order.payablePaise,
   occurredAt: now, precisionMs: 1, ...overrides
 });
 
-test('QR uses exact payable paise, repeat creation is stable and two orders never reserve the same amount', async () => {
+test('QR uses exact payable paise, repeat creation is stable and two orders can share the same amount', async () => {
   const store = paymentStore(config, memoryDatabase());
   const [one, two, duplicate] = await Promise.all([
     store.create(orderInput('one')), store.create(orderInput('two')), store.create(orderInput('one'))
   ]);
-  assert.notEqual(one.order.payablePaise, two.order.payablePaise);
+  assert.equal(one.order.payablePaise, 55000);
+  assert.equal(two.order.payablePaise, 55000);
+  assert.notEqual(one.order.gatewayReference, two.order.gatewayReference);
   assert.equal(one.order.id, duplicate.order.id);
   assert.equal(Number(one.created) + Number(duplicate.created), 1);
   assert.equal(view(one.order, now).requestedAmount, '550.00');
@@ -86,17 +89,18 @@ test('QR and exact amount expire together at five minutes', () => {
   assert.equal(order.payablePaise, 55099);
   assert.equal(view(order, now + 5 * 60_000 - 1).status, 'pending');
   assert.equal(view(order, now + 5 * 60_000).status, 'expired');
-  assert.throws(() => reserve(state, { ...request, key: 'b', id: 'b', now: now + 5 * 60_000 - 1 }), { status: 409 });
+  assert.equal(reserve(state, { ...request, key: 'c', id: 'c', now }).state.orders.c.payablePaise, 55099);
   const next = reserve(state, { ...request, key: 'b', id: 'b', now: now + 5 * 60_000 });
   assert.equal(next.state.orders.b.payablePaise, 55099);
   assert.equal(next.state.orders.b.status, 'pending');
 });
 
-test('ninety concurrent orders get distinct amounts and forty credits confirm the matching orders', async () => {
+test('ninety concurrent orders get one amount and distinct GWP IDs and forty credits confirm the matching orders', async () => {
   const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
   const orders = (await Promise.all(Array.from({ length: 90 }, (_, index) =>
     store.create(orderInput('concurrent-' + index))))).map(({ order }) => order);
-  assert.equal(new Set(orders.map(order => order.payablePaise)).size, 90);
+  assert.equal(new Set(orders.map(order => order.gatewayReference)).size, 90);
+  assert.ok(orders.every(order => order.payablePaise === 55000));
   const matches = await Promise.all(orders.slice(0, 40).map((order, index) =>
     store.observe(paidAlert(order, { eventId: 'credit-' + index }), now)));
   assert.deepEqual(matches.map(result => result.orderId), orders.slice(0, 40).map(order => order.id));
@@ -112,7 +116,7 @@ test('actual-format Paytm notification matches, incorrect package and non-credit
   assert.equal(accepted.occurredAt, now);
   assert.equal(accepted.precisionMs, 1);
   assert.equal(accepted.postTimeOnly, false);
-  assert.equal(androidAlert(snapshot('550.00'), 'device'), null);
+  assert.equal(androidAlert(snapshot('550.00'), 'device').amountPaise, 55000);
   assert.equal(androidAlert(snapshot('550.30', { packageName: 'net.one97.paytm' }), 'device'), null);
   assert.equal(androidAlert(snapshot('550.30', { text: 'Refund of ₹550.30 received' }), 'device'), null);
   assert.equal(androidAlert(snapshot('550.30', { text: '₹550.30 Received from Test User' }), 'device').postTimeOnly, true);
@@ -212,10 +216,10 @@ test('Paytm email confirms ₹1.07 directly and duplicate receipts cannot verify
   }).state);
   const parse = message => gmailAlert(message, [paytmSender], 'GARENA STORE');
   await create(orderId, paytmReceiptAt + 12_000);
-  const wrongAmount = parse(paytmReceipt({ subjectAmount: '1.00', bodyAmount: '1', id: 'whole-rupee' }));
+  const wrongAmount = parse(paytmReceipt({ paytmId: (await store.get(orderId)).gatewayReference, subjectAmount: '1.00', bodyAmount: '1', id: 'whole-rupee' }));
   assert.equal((await store.observe(wrongAmount, paytmReceiptAt + 30_000)).result, 'unmatched');
   assert.equal((await store.get(orderId)).status, 'pending');
-  const valid = parse(paytmReceipt());
+  const valid = parse(paytmReceipt({ paytmId: (await store.get(orderId)).gatewayReference }));
   assert.equal((await store.observe(valid, paytmReceiptAt + 30_000)).result, 'succeeded');
   assert.equal((await store.get(orderId)).verification, 'gmail_notification');
   assert.deepEqual(Object.values(await store.outbox()).map(event => event.body.type), ['payment.succeeded']);
@@ -234,7 +238,7 @@ test('Paytm email leaves two reservations in the same reported minute unresolved
     }).state);
   }
   const valid = gmailAlert(paytmReceipt(), [paytmSender], 'GARENA STORE');
-  assert.equal((await store.observe(valid, paytmReceiptAt + 30_000)).result, 'ambiguous');
+  assert.equal((await store.observe(valid, paytmReceiptAt + 30_000)).reason, 'gateway_reference_required');
   assert.equal((await store.get('current')).status, 'pending');
   assert.deepEqual(await store.outbox(), {});
 });
@@ -287,8 +291,8 @@ test('An email-confirmed payment cannot be credited again by a delayed Android a
   await reserveExact('second', paytmReceiptAt + 300_000, 3);
   const second = await store.get('second');
   const postedAt = paytmReceiptAt + 310_000;
-  const lateAndroid = paidAlert(second, { occurredAt: postedAt, eventId: 'delayed-credit', postTimeOnly: true });
-  assert.equal((await store.observe(lateAndroid, postedAt)).result, 'ambiguous');
+  const lateAndroid = paidAlert(second, { gatewayReference: null, occurredAt: postedAt, eventId: 'delayed-credit', postTimeOnly: true });
+  assert.equal((await store.observe(lateAndroid, postedAt)).reason, 'gateway_reference_required');
   assert.equal((await store.get('second')).status, 'pending');
   assert.equal((await store.observe({ ...lateAndroid, eventId: 'new-credit', gatewayReference: second.gatewayReference }, postedAt)).result, 'succeeded');
   assert.deepEqual(Object.values(await store.outbox()).map(event => event.body.payment.id), ['first', 'second']);
@@ -329,11 +333,14 @@ test('Gmail API scan uses OAuth, records matching evidence and skips known messa
     }) };
   };
   try {
-    const result = await pollGmail(store, now, fetcher);
+    const other = (await store.create(orderInput('other-mail'))).order;
+    assert.equal((await pollGmail(store, now, fetcher, undefined, other)).observed, 0);
+    assert.equal((await store.get(order.id)).status, 'pending');
+    const result = await pollGmail(store, now, fetcher, undefined, order);
     assert.equal(result.observed, 1);
     assert.equal((await store.get(order.id)).verification, 'gmail_notification');
     assert.equal((await pollGmail(store, now + 60_000, fetcher)).fetched, 0);
-    assert.equal(reads, 1);
+    assert.equal(reads, 2);
   } finally {
     for (const [name, value] of Object.entries(old)) {
       if (value === undefined) delete process.env[name];
@@ -357,7 +364,7 @@ test('verification and webhook state are atomic, duplicate events and reused UTR
   assert.equal((await store.observe(gmail, now)).result, 'unmatched');
   assert.equal((await store.get(a.id)).observedReference, undefined);
   assert.equal((await store.confirm(a.id, reference, now)).verification, 'dashboard_verified');
-  assert.equal((await store.observe({ ...gmail, amountPaise: b.payablePaise, eventId: 'mail-2' }, now)).result, 'conflict');
+  assert.equal((await store.observe({ ...gmail, gatewayReference: b.gatewayReference, amountPaise: b.payablePaise, eventId: 'mail-2' }, now)).result, 'conflict');
   assert.equal((await store.observe(paidAlert(b, { eventId: 'old', occurredAt: now - 300_000 }), now)).result, 'unmatched');
   await assert.rejects(store.confirm(b.id, reference, now), { status: 409 });
   assert.equal(Object.keys(await store.outbox()).length, 1);
@@ -370,7 +377,7 @@ test('a queued Android notification can verify an in-window payment without a UT
   const paidAt = now + 299_999;
   assert.equal(view(order, late).status, 'expired');
   const evidence = androidAlert(snapshot(view(order, late).payableAmount, {
-    postedAt: paidAt, text: '₹' + view(order, late).payableAmount + ' Received from Test User'
+    postedAt: paidAt, text: '₹' + view(order, late).payableAmount + ' Received from Test User\nOrder ' + order.gatewayReference
   }), 'device');
   assert.equal(evidence.reference, null);
   assert.ok(evidence.postTimeOnly);
@@ -387,7 +394,7 @@ test('Android still auto-confirms when Paytm reports a time rounded to the minut
   const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
   const order = (await store.create(orderInput('minute', now - 35_000))).order;
   const text = '₹' + view(order, now).payableAmount + ' Received from Test User\nReceived on 27 Aug 2026 06:38 PM';
-  const evidence = androidAlert(snapshot('', { postedAt: now + 90_000, text }), 'device');
+  const evidence = androidAlert(snapshot('', { postedAt: now + 90_000, text: text + '\nOrder ' + order.gatewayReference }), 'device');
   assert.equal(evidence.precisionMs, 60_000);
   assert.equal((await store.observe(evidence, now + 90_000)).result, 'succeeded');
 });
@@ -399,21 +406,21 @@ test('a reused amount requires a checkout reference and rejects another order UT
   const release = now + 5 * 60_000;
   const reissue = (await store.create({ ...differentKey('replacement'), now: release })).order;
   assert.equal(original.payablePaise, reissue.payablePaise);
-  const newCredit = paidAlert(reissue, { occurredAt: release + 1000, eventId: 'new-event' });
+  const newCredit = paidAlert(reissue, { gatewayReference: null, occurredAt: release + 1000, eventId: 'new-event' });
   const delayed = paidAlert(original, { occurredAt: release - 1000, eventId: 'old-event', reference: '123456789012' });
   assert.equal((await store.observe(delayed, release + 1000)).orderId, original.id);
   assert.equal((await store.get(original.id)).status, 'succeeded');
-  const copiedReference = { ...newCredit, orderId: reissue.id, eventId: 'copied-reference', reference: delayed.reference };
+  const copiedReference = { ...newCredit, gatewayReference: reissue.gatewayReference, eventId: 'copied-reference', reference: delayed.reference };
   assert.equal((await store.observe(copiedReference, release + 1000)).result, 'conflict');
   const oldQr = { ...newCredit, eventId: 'original-qr', orderId: original.id };
   assert.equal((await store.observe(oldQr, release + 1000)).result, 'unmatched');
-  assert.equal((await store.observe(newCredit, release + 1000)).reason, 'gateway_reference_required_after_reuse');
+  assert.equal((await store.observe(newCredit, release + 1000)).reason, 'gateway_reference_required');
   assert.equal((await store.observe({ ...newCredit, eventId: 'referenced-credit', gatewayReference: reissue.gatewayReference }, release + 1000)).result, 'succeeded');
   assert.equal((await store.get(reissue.id)).reviewReason, undefined);
   assert.equal(Object.keys(await store.outbox()).length, 2);
 });
 
-test('signed Android credits release a paid amount immediately and emit one webhook per order', async t => {
+test('signed Android credits distinguish simultaneous equal amounts and emit one webhook per order', async t => {
   t.mock.timers.enable({ apis: ['Date'], now });
   const settings = { ...config, autoConfirm: true };
   const db = memoryDatabase();
@@ -444,15 +451,15 @@ test('signed Android credits release a paid amount immediately and emit one webh
 
   const first = (await create('first-order')).json;
   assert.equal(first.status, 'pending');
-  assert.equal((await create('second-order')).status, 409);
+  assert.equal((await create('second-order')).status, 201);
   t.mock.timers.setTime(now + 5_000);
-  const firstAlert = snapshot(first.payableAmount, { postedAt: Date.now() });
+  const firstAlert = snapshot(first.payableAmount, { postedAt: Date.now(), title: 'Order ' + first.gatewayReference });
   assert.equal((await sendAlert(firstAlert)).json.result, 'succeeded');
 
   const second = (await create('second-order')).json;
   assert.notEqual(second.id, first.id);
   assert.equal(second.payableAmount, first.payableAmount);
-  assert.equal(second.createdAt, now + 5_000);
+  assert.equal(second.createdAt, now);
   await db.transaction('checkoutV2', state => {
     state.orders[second.id].amountReused = true;
     state.orders[second.id].reviewReason = 'reused_amount';
@@ -597,7 +604,7 @@ test('registered websites isolate credentials and verify Paytm Order IDs on shar
   assert.equal(a.status, 201);
   assert.equal(b.status, 201);
   assert.notEqual(a.json.id, b.json.id);
-  assert.notEqual(a.json.payableAmount, b.json.payableAmount);
+  assert.equal(a.json.payableAmount, b.json.payableAmount);
   assert.equal((await make(one, 'https://north.example/new-url')).status, 409);
   assert.equal((await make(one, 'https://north.example/receipt')).json.id, a.json.id);
   const verify = (order, apiKey) => post('verify', { id: order.gatewayReference, reference: order.reference,
@@ -633,6 +640,56 @@ test('registered websites isolate credentials and verify Paytm Order IDs on shar
   await post('dashboard-site-update', { id: one.site.id, operation: 'disable' });
   assert.equal((await verify(a.json, rotated.json.apiKey)).status, 401);
   assert.equal((await verify(b.json, two.apiKey)).json.verified, true);
+});
+
+test('dashboard configures isolated website hooks without per-site environment variables', async () => {
+  const settings = { ...config, webhookUrl: null };
+  const db = memoryDatabase();
+  const store = paymentStore(settings, db);
+  const handler = gateway({ paymentStore: () => store, dbConfigured: () => true, readSettings: () => settings });
+  const browser = { origin: config.origin, host: new URL(config.origin).host };
+  const login = await request(handler, 'dashboard-login', 'POST', { headers: browser, body: { key: 'admin-' + key } });
+  const headers = { ...browser, cookie: login.headers['set-cookie'].split(';')[0] };
+  const post = (action, body) => request(handler, action, 'POST', { headers, body });
+  const sites = [];
+  const keys = ['A'.repeat(48), 'B'.repeat(48)];
+  const received = [];
+  const deliver = async (url, opts) => {
+    received.push({ url, opts });
+    return { ok: received.length !== 1 };
+  };
+  for (const i of [0, 1]) {
+    const origin = 'https://shop' + i + '.example';
+    const { site } = (await post('dashboard-site-create', { name: 'Store ' + i, origin })).json;
+    sites.push(site);
+    assert.equal(site.webhookUrl, origin + '/api/payment-webhook');
+    const data = { id: site.id, operation: 'webhook' };
+    assert.equal((await post('dashboard-site-update', data)).status, 400);
+    const update = await post('dashboard-site-update', { ...data, signingSecret: keys[i] });
+    assert.equal(update.json.site.webhookEnabled, true);
+    assert.equal(JSON.stringify(update.json).includes(keys[i]), false);
+    assert.equal(JSON.stringify(await store.site(site.id)).includes(keys[i]), false);
+    const { order } = await store.create({ ...orderInput('order' + i), source: 'storefront', siteId: site.id });
+    await store.confirm(order.id, '12345678901' + i, now);
+    await sendEvent(store, settings, digest(order.id + ':payment.succeeded'), now, deliver);
+  }
+  await retryEvents(store, settings, now + 60000, deliver);
+  assert.deepEqual(received.map(item => item.url), [sites[0].webhookUrl, sites[1].webhookUrl, sites[0].webhookUrl]);
+  for (const [index, { opts }] of received.entries()) {
+    const time = opts.headers['x-gateway-timestamp'];
+    assert.equal(opts.headers['x-gateway-signature'], 'sha256=' + mac(keys[index % 2], time + '.' + opts.body));
+    assert.equal(opts.redirect, 'error');
+  }
+  const id = sites[0].id;
+  const { order } = await store.create({ ...orderInput('paused'), source: 'storefront', siteId: id });
+  await store.confirm(order.id, '123456789015', now);
+  await post('dashboard-site-update', { id, operation: 'webhook-off' });
+  await retryEvents(store, { ...settings, webhookUrl: config.webhookUrl }, now + 65000, deliver);
+  assert.equal(received.length, 3);
+  assert.equal((await post('dashboard-site-update', { id, operation: 'webhook' })).json.site.webhookEnabled, true);
+  await retryEvents(store, settings, now + 130000, deliver);
+  assert.equal(received.length, 4);
+  assert.equal(received[3].url, sites[0].webhookUrl);
 });
 
 test('Vercel switches independently stop Android processing and Gmail push or scheduled scans', async t => {
@@ -713,7 +770,7 @@ test('authenticated Gmail push confirms an exact referenced credit and the merch
 
   const now = Date.now();
   const payableAmount = view(order, now).payableAmount;
-  const text = 'INR ' + payableAmount + ' credited. UTR: 432143214321. Order ' + order.id;
+  const text = 'INR ' + payableAmount + ' credited. UTR: 432143214321. Order ' + order.gatewayReference;
   const mail = {
     id: 'credit1', internalDate: String(now), payload: {
       mimeType: 'text/plain', body: { data: Buffer.from(text).toString('base64url') },
@@ -771,7 +828,7 @@ test('authenticated Gmail push confirms an exact referenced credit and the merch
 test('an email without a checkout reference cannot automatically confirm a payment', async () => {
   const store = paymentStore({ ...config, gmailAutoConfirm: true }, memoryDatabase());
   const { order } = await store.create(orderInput('gmail-review'));
-  const evidence = paidAlert(order, { source: 'gmail', reference: '123412341234', orderId: null });
+  const evidence = paidAlert(order, { source: 'gmail', reference: '123412341234', gatewayReference: null });
   assert.equal((await store.observe(evidence, now)).result, 'unmatched');
   assert.equal((await store.get(order.id)).status, 'pending');
   assert.deepEqual(await store.outbox(), {});
@@ -792,6 +849,7 @@ test('storefront creates QR, polls, opens checkout and receives signed Android o
   assert.equal(create.status, 201);
   const { id, upiUri, qr, payableAmount, checkoutUrl } = create.json;
   assert.match(create.json.gatewayReference, /^GWP\d{14}$/);
+  assert.equal(payableAmount, '550.00');
   assert.equal(new URL(upiUri).searchParams.get('tr'), create.json.gatewayReference);
   assert.equal(new URL(upiUri).searchParams.get('tn'), 'Order ' + create.json.gatewayReference);
   assert.match(qr, /^data:image\/png;base64,/);
@@ -803,7 +861,7 @@ test('storefront creates QR, polls, opens checkout and receives signed Android o
 
   const timestamp = String(Math.floor(Date.now() / 1000));
   const input = JSON.stringify(snapshot(payableAmount, {
-    postedAt: Date.now(), text: '₹' + payableAmount + ' Received from Test User'
+    postedAt: Date.now(), text: '₹' + payableAmount + ' Received from Test User\nOrder ' + create.json.gatewayReference
   }));
   const deviceId = 'android-test';
   const body = { deviceId, payload: input };
@@ -928,7 +986,7 @@ test('checkout hides the QR at five minutes and confirms a delayed signed alert 
   const deviceId = 'android-test';
   const timestamp = String(Math.floor(Date.now() / 1000));
   const input = JSON.stringify(snapshot('', {
-    postedAt: now + 299_999, text: '₹' + created.json.payableAmount + ' Received from Test User'
+    postedAt: now + 299_999, text: '₹' + created.json.payableAmount + ' Received from Test User\nOrder ' + created.json.gatewayReference
   }));
   const matched = await request(handler, 'android', 'POST', {
     body: { deviceId, payload: input },
@@ -949,20 +1007,20 @@ test('a rounded payment time straddling QR expiry stays in review', async () => 
   assert.equal(view(await store.get(order.id), order.expiresAt + 65_000).status, 'expired');
 });
 
-test('a whole-rupee amount has ninety-nine distinct offsets within one rupee', () => {
+test('exact amount range and repeated GWP collisions with more than 99 orders', () => {
+  assert.equal(amountPaise('1'), 100);
+  assert.equal(amountPaise('100000.00'), 10000000);
+  assert.throws(() => amountPaise('100000.01'), { status: 400 });
+  assert.throws(() => amountPaise('0.99'), { status: 400 });
   let state;
-  for (let i = 0; i < 99; i++) {
+  for (let i = 0; i < 101; i++) {
     ({ state } = reserve(state, {
-      amount: 55000, key: 'capacity-' + i, fingerprint: 'capacity-' + i, id: 'order-' + i, now, start: i, account: 'a'
+      amount: 55000, key: 'capacity-' + i, fingerprint: 'capacity-' + i, id: 'order-' + i, now, gatewayNumber: 42, account: 'a'
     }));
   }
-  const amounts = Object.values(state.orders).map(order => order.payablePaise);
-  assert.equal(new Set(amounts).size, 99);
-  assert.equal(Math.min(...amounts), 55001);
-  assert.equal(Math.max(...amounts), 55099);
-  assert.throws(() => reserve(state, {
-    amount: 55000, key: 'capacity-extra', fingerprint: 'extra', id: 'extra', now, start: 0, account: 'a'
-  }), { status: 409 });
+  const orders = Object.values(state.orders);
+  assert.equal(new Set(orders.map(order => order.gatewayReference)).size, 101);
+  assert.ok(orders.every(order => order.payablePaise === 55000));
 });
 
 test('customer data stays private and is preserved from pending through successful payment', async () => {
@@ -1020,7 +1078,7 @@ test('a rounded timestamp which may start before reservation needs review', asyn
 test('a signed notification posted inside the first reserved minute uses its precise post time', async () => {
   const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
   const { order } = await store.create(orderInput('refined-boundary', now - 10_000));
-  const alert = androidAlert(snapshot(view(order, now).payableAmount), 'device');
+  const alert = androidAlert(snapshot(view(order, now).payableAmount, { title: 'Order ' + order.gatewayReference }), 'device');
   assert.equal(alert.occurredAt, now);
   assert.equal((await store.observe(alert, now)).result, 'succeeded');
   assert.equal((await store.get(order.id)).reviewReason, undefined);
@@ -1050,7 +1108,7 @@ test('Paytm Business mixed language, seconds, Hindi minute and IST noon/midnight
   }
 });
 
-test('reject invalid and conflicting payment times, refunds, untrusted packages and whole rupees', () => {
+test('reject invalid and conflicting payment times, refunds, untrusted packages and accept whole rupees', () => {
   for (const text of [
     'Received on 31 Feb 2026, 01:46:30 PM', 'Received on 12 Dec 2026, 01:46:65 PM',
     'Received on 12 Dec 2026, 13:46:30 PM', 'Received on 12 Dec 2026, 01:46:30 PM\nReceived on 12 Dec 2026, 01:47:30 PM',
@@ -1058,7 +1116,7 @@ test('reject invalid and conflicting payment times, refunds, untrusted packages 
     '₹599.65 Received on 12 Dec 2026, 01:46:30 PM'
   ]) assert.equal(androidAlert(lockedNotification({ text }), 'phone'), null);
   assert.equal(androidAlert(lockedNotification({ packageName: 'test' }), 'phone'), null);
-  assert.equal(androidAlert(lockedNotification({ title: '₹1.00 Example से प्राप्त हुआ' }), 'phone'), null);
+  assert.equal(androidAlert(lockedNotification({ title: '₹1.00 Example से प्राप्त हुआ' }), 'phone').amountPaise, 100);
 });
 
 test('signed locked-phone receipt matches expired original QR, not the reused amount, and sends one webhook', async t => {
@@ -1069,7 +1127,7 @@ test('signed locked-phone receipt matches expired original QR, not the reused am
   const store = paymentStore(settings, db);
   for (const [id, start] of [['original', '13:44:15'], ['replacement', '13:50:00']]) {
     await db.transaction('checkoutV2', state => reserve(state, {
-      account: settings.account, key: id, reference: id, id, amount: 59900,
+      account: settings.account, key: id, reference: id, id, amount: 59954,
       fingerprint: id, start: 53, now: ist(start)
     }).state);
   }
@@ -1092,16 +1150,21 @@ test('signed locked-phone receipt matches expired original QR, not the reused am
         mac(process.env.ANDROID_OBSERVER_SECRET, deviceId + '.' + timestamp + '.' + payload) }
     });
   };
-  assert.equal((await send(lockedNotification())).json.result, 'succeeded');
-  assert.equal((await send(lockedNotification())).json.orderId, 'original');
-  const copy = lockedNotification({ id: 'b'.repeat(64), text: '12 Dec 2026 01:46 PM को प्राप्त हुआ' });
+  const ref = (await store.get('original')).gatewayReference;
+  const receipt = opts => {
+    const note = lockedNotification(opts);
+    return { ...note, text: note.text + '\nOrder ' + ref };
+  };
+  assert.equal((await send(receipt())).json.result, 'succeeded');
+  assert.equal((await send(receipt())).json.orderId, 'original');
+  const copy = receipt({ id: 'b'.repeat(64), text: '12 Dec 2026 01:46 PM को प्राप्त हुआ' });
   assert.equal((await send(copy)).json.result, 'already_succeeded');
   assert.equal((await store.get('replacement')).status, 'pending');
   assert.deepEqual(dispatched.map(event => [event.type, event.payment.id]), [['payment.succeeded', 'original']]);
-  const unmatched = await send(lockedNotification({ id: 'c'.repeat(64), title: '₹599.55 Example से प्राप्त हुआ' }));
+  const unmatched = await send(receipt({ id: 'c'.repeat(64), title: '₹599.55 Example से प्राप्त हुआ' }));
   assert.equal(unmatched.json.reason, 'no_matching_reservation');
-  const ignored = await send(lockedNotification({ id: 'd'.repeat(64), title: '₹1.00 Example से प्राप्त हुआ' }));
-  assert.equal(ignored.json.reason, 'whole_rupees');
+  const ignored = await send(receipt({ id: 'd'.repeat(64), title: '₹1.00 Example से प्राप्त हुआ' }));
+  assert.equal(ignored.json.reason, 'no_matching_reservation');
   assert.equal((await request(handler, 'dashboard-alerts', 'GET')).status, 401);
   const browser = { host: 'gateway.example.test', origin: 'https://gateway.example.test' };
   const login = await request(handler, 'dashboard-login', 'POST', { headers: browser, body: { key: 'admin-' + key } });
@@ -1109,14 +1172,14 @@ test('signed locked-phone receipt matches expired original QR, not the reused am
   const rows = (await request(handler, 'dashboard-alerts', 'GET', { headers })).json.alerts;
   assert.equal(rows.length, 4);
   assert.doesNotMatch(JSON.stringify(await store.alerts()), /Example|Received on|प्राप्त/);
-  const row = rows.find(item => item.result === 'unmatched');
+  const row = rows.find(item => item.amount === '599.55');
   assert.equal(row.amount, '599.55');
   assert.equal(row.paymentAt, ist('13:46:30'));
   assert.equal(row.postedAt, ist('13:51:09'));
   assert.equal(row.at, now);
 });
 
-test('Hindi minute overlapping two QRs goes to review even if reposted inside that minute', async () => {
+test('Hindi notification without GWP cannot confirm either overlapping QR', async () => {
   const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
   for (const start of ['13:41:15', '13:46:15']) {
     await store.create({ ...orderInput(start, ist(start)), amount: 59999 });
@@ -1124,7 +1187,7 @@ test('Hindi minute overlapping two QRs goes to review even if reposted inside th
   const alert = androidAlert(lockedNotification({
     title: '₹599.99 Test से प्राप्त हुआ', text: '12 Dec 2026 01:46 PM को प्राप्त हुआ', postedAt: ist('13:46:37')
   }), 'test');
-  assert.equal((await store.observe(alert, ist('13:51:10'))).result, 'ambiguous');
+  assert.equal((await store.observe(alert, ist('13:51:10'))).reason, 'gateway_reference_required');
   assert.deepEqual(await store.outbox(), {});
 });
 
@@ -1145,7 +1208,7 @@ test('Garena Shop uses separate credentials, IDs and polling, with no cross-stor
     const shop = await create(b);
     assert.equal(shop.status,201);
     assert.notEqual(shop.json.id,original.json.id);
-    assert.notEqual(shop.json.payableAmount,original.json.payableAmount);
+    assert.equal(shop.json.payableAmount,original.json.payableAmount);
     assert.equal((await create(b)).json.id,shop.json.id);
     assert.equal((await status(b,original.json.id)).status,404);
     assert.equal((await status(a,shop.json.id)).status,404);
@@ -1179,9 +1242,9 @@ test('cancel releases a referenced QR immediately without crediting a new order 
   await allocate('new', now + 1, 2);
   const current = await store.get('new');
   assert.equal(current.payablePaise, old.payablePaise);
-  assert.equal(current.referenceRequired, true);
+  assert.notEqual(current.gatewayReference, old.gatewayReference);
   const at = now + 500;
-  const ambiguous = await store.observe(paidAlert(current, { eventId: 'no-reference', occurredAt: at }), at);
+  const ambiguous = await store.observe(paidAlert(current, { gatewayReference: null, eventId: 'no-reference', occurredAt: at }), at);
   assert.notEqual(ambiguous.result, 'succeeded');
   const late = await store.observe({ source: 'gmail', eventId: 'old-receipt', amountPaise: old.payablePaise,
     occurredAt: at, paytmReceiptId: old.gatewayReference.toLowerCase() }, at);
@@ -1227,5 +1290,85 @@ test('a referenced payment made before cancellation can settle the old QR after 
     assert.equal(Object.values(await store.outbox()).length, 1);
     assert.deepEqual(await store.observe(evidence, now + 2000), confirmation);
     assert.equal(Object.values(await store.outbox()).length, 1);
+  }
+});
+
+test('ten identical ₹499 checkouts settle by GWP only, including duplicate Gmail receipts', async () => {
+  const store = paymentStore({ ...config, gmailAutoConfirm: true }, memoryDatabase());
+  const orders = await Promise.all(Array.from({ length: 10 }, async (_, i) =>
+    (await store.create({ ...orderInput('cart-' + i, paytmReceiptAt), amount: 49900 })).order));
+  const at = paytmReceiptAt + 30000;
+  const receipt = (paytmId, id, amount = '499.00') => gmailAlert(paytmReceipt({
+    id, paytmId, subjectAmount: amount, bodyAmount: amount, receivedAt: at
+  }), [paytmSender], 'GARENA STORE');
+  const target = orders[7];
+  for (const evidence of [
+    receipt(target.gatewayReference, 'wrong-amount', '499.01'),
+    receipt(target.id.replaceAll('-', ''), 'uuid'),
+    { ...receipt(target.gatewayReference, 'late'), occurredAt: target.expiresAt }
+  ]) assert.equal((await store.observe(evidence, target.expiresAt + 60000)).result, 'unmatched');
+  assert.deepEqual(await store.outbox(), {});
+  const outcomes = await Promise.all(['one', 'two'].map(id =>
+    store.observe(receipt(target.gatewayReference, id), at)));
+  assert.deepEqual(outcomes.map(x => x.result).sort(), ['duplicate', 'succeeded']);
+  assert.equal(Object.keys(await store.outbox()).length, 1);
+  for (const order of orders) {
+    assert.equal(view(order, at).payableAmount, '499.00');
+    assert.equal((await store.get(order.id)).status, order.id === target.id ? 'succeeded' : 'pending');
+  }
+});
+
+test('UPI instructions carry exact INR and the GWP ID from ₹1 to ₹1,00,000', async () => {
+  const store = paymentStore(config, memoryDatabase());
+  const handler = gateway({ paymentStore: () => store, dbConfigured: () => true, readSettings: () => config });
+  for (const amount of ['1.00', '499.00', '499.37', '100000.00']) {
+    const response = await request(handler, 'create', 'POST', {
+      headers: { authorization: 'Bearer ' + key, 'idempotency-key': 'exact-' + amount },
+      body: { reference: 'exact-' + amount.replace('.', '-'), amount }
+    });
+    assert.equal(response.status, 201);
+    const payment = response.json;
+    assert.equal(payment.requestedAmount, amount);
+    assert.equal(payment.payableAmount, amount);
+    const params = new URL(payment.upiUri).searchParams;
+    assert.equal(params.get('am'), amount);
+    assert.equal(params.get('tr'), payment.gatewayReference);
+    assert.match(payment.qr, /^data:image\/png;base64,/);
+  }
+});
+
+test('two delayed Gmail jobs and concurrent status checks share at most two claims', async () => {
+  const settings = { ...config, gmailAutoConfirm: true };
+  const store = paymentStore(settings, memoryDatabase());
+  const { order } = await store.create(orderInput('two-checks', now));
+  const jobs = [];
+  await scheduleBackups(order, async (topic, data, options) => jobs.push({ topic, data, options }), now);
+  assert.deepEqual(jobs.map(x => x.options.delaySeconds), [180, 298]);
+  assert.equal(new Set(jobs.map(x => x.options.idempotencyKey)).size, 2);
+  const scans = [];
+  const scan = async (_, time, fetcher, deliver, target) => {
+    assert.equal(target.id, order.id);
+    scans.push(time - now);
+    return { observed: 0 };
+  };
+  const run = (stage, age) => runBackup(store, settings, order.id, stage, now + age, scan);
+  await run('first', 179999);
+  await Promise.all([run('first', 180000), run('first', 180000)]);
+  await run('first', 221000);
+  await run('final', 297999);
+  await Promise.all([run('final', 298000), run('final', 298000)]);
+  await run('final', 300100);
+  assert.deepEqual(scans, [180000, 298000]);
+});
+
+test('backup skips paid, cancelled, disabled and stale QR checks', async () => {
+  const settings = { ...config, gmailAutoConfirm: true };
+  const store = paymentStore(settings, memoryDatabase());
+  for (const kind of ['paid', 'cancelled', 'disabled', 'stale']) {
+    const { order } = await store.create(orderInput(kind, now));
+    if (kind === 'paid') await store.confirm(order.id, '321654987012', now + 1000);
+    if (kind === 'cancelled') await store.fail(order.id, now + 1000);
+    await runBackup(store, { ...settings, gmailAutoConfirm: kind !== 'disabled' }, order.id,
+      'final', now + (kind === 'stale' ? 360001 : 298000), () => assert.fail('unexpected Gmail scan'));
   }
 });

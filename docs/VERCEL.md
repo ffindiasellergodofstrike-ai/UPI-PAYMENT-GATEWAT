@@ -1,6 +1,6 @@
 # Deploy the UPI gateway with Gmail verification
 
-The gateway keeps the Android notification path and exact payable amount, including assigned paise. A valid Gmail receipt can independently confirm the same order. Only a successful confirmation updates the order to `succeeded` and triggers the merchant webhook.
+The gateway keeps the Android notification path and exact payable amount, including any requested paise. A valid Gmail receipt can independently confirm the same order. Only a successful confirmation updates the order to `succeeded` and triggers the merchant webhook.
 
 ## 1. Prepare Vercel
 
@@ -44,3 +44,9 @@ Set `ANDROID_AUTO_CONFIRM=false` to ignore Android observer requests before reco
 Set `GMAIL_AUTO_CONFIRM=false` to pause Gmail push processing, scheduled mailbox scans and watch renewal. To resume Gmail, set it to `true`, redeploy and run `/api/maintenance` to register or renew the watch. Vercel applies flag changes to the next deployment.
 
 Both sources update the same Firebase order. A transaction commits success and its webhook together, so a second valid signal for that order cannot create another success event.
+
+## Pending QR checks
+
+With Gmail auto-confirm enabled, a newly created QR schedules two Vercel Queue messages at 180 and 298 seconds from creation. The private consumer uses Vercel project authentication. No new environment variable is required. Queue delivery and Gmail latency may vary. The status and hosted checkout routes also check for due work, using the same atomic Firebase claim for each stage. Each stage can start at most one scan, including on repeated delivery. No scans run for paid or cancelled orders. A delayed final callback has 60 seconds of grace to process an in-window receipt, without extending QR validity.
+
+The scan filters by GWP ID before recording evidence. Normal Gmail push, daily maintenance and webhook retries remain independent. Each scan may use multiple Gmail API calls. Monitor queue, function and Gmail usage. Storefronts must accept equal requested and payable amounts before opening checkout.

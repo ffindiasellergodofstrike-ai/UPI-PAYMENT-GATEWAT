@@ -1,6 +1,6 @@
 # UPI Payment Gateway
 
-A hosted INR checkout for one merchant. The storefront server creates the order through a Vercel Function. The function reserves a unique payable amount in Firebase Realtime Database and returns an amount-bearing UPI QR and hosted checkout link. A trusted Android phone can report incoming Paytm for Business notifications. Gmail alerts are optional. The storefront can poll or subscribe to signed webhooks.
+A hosted INR checkout for one merchant. The storefront server creates the order through a Vercel Function. The function assigns a unique GWP reference in Firebase Realtime Database and returns an amount-bearing UPI QR and hosted checkout link. A trusted Android phone can report incoming Paytm for Business notifications. Gmail alerts are optional. The storefront can poll or subscribe to signed webhooks.
 
 ## Deploy
 
@@ -16,11 +16,13 @@ Open the gateway URL and sign in with `GATEWAY_ADMIN_KEY` from your Vercel Produ
 
 Use **Websites** to register each storefront's HTTPS origin and issue it a separate API key. The **Payments** page filters orders by website and shows customer, payment and verification details. A registered website can use the gateway-hosted branded checkout or show the returned UPI QR on its own page. All websites share the configured receiving account. [Integration steps](docs/API.md#storefront-integration)
 
+Open **Websites → Webhook** to copy the payment URL and enable signed deliveries for a registered site. Enter its existing server secret or generate one and save it on the receiver. See [webhook setup](docs/API.md#signed-webhooks).
+
 Use **Payments → Export data** to download Excel, CSV or a plain-text report. Choose **Orders** for payment IDs, amounts, website and verification details or **Customers** for matching contact details, order counts and last order time. The customer report skips orders without a mobile number. Excel keeps phone numbers and UTRs as text.
 
 Choose the last 7 days, 10 days, 1 month, 3 months, custom dates or all available dates. The dates include both endpoints and use order creation time in IST. Exports cover every matching page and start with the current search and status filters. Only retained records are available. Keep these files private as they may contain personal data.
 
-New QR codes and UPI buttons expire five minutes after order creation. An amount confirmed by Gmail stays reserved until the original QR expires, so a delayed Android notification cannot immediately be assigned to another order. A delayed alert can still confirm the original order when its payment time qualifies. Maintenance deletes unpaid expired and manually closed orders after seven days. Successful orders and historical verification evidence are retained.
+New QR codes and UPI buttons expire five minutes after order creation. A delayed alert can still confirm the original order when its payment time qualifies. Maintenance deletes unpaid expired and manually closed orders after seven days. Successful orders and historical verification evidence are retained.
 
 ## Storefront integration
 
@@ -35,7 +37,7 @@ Keep API credentials on website A's server. Set `MERCHANT_WEBHOOK_URL` to A's HT
 | `POST /api/gateway?action=confirm` | `Authorization: Bearer <GATEWAY_ADMIN_KEY>`. JSON `{"id":"<id>","reference":"<12-digit UTR>"}`. Use after comparing the transfer against the Paytm Dashboard or bank records. |
 | `GET /api/gateway?action=health` | Reports the gateway enable flag. |
 
-Create returns `id`, your `reference`, `requestedAmount`, `payableAmount`, `checkoutUrl`, `expiresAt` and `matchUntil` (both five minutes after a new order is created) as Unix milliseconds, and for a payable order `upiUri` and `qr` (a PNG data URL). Redirect to the checkout link or display the returned QR on A. Render the **exact payable amount** to the customer. Amounts are strings in INR and the gateway computes in integer paise. An order for `550.00` can receive `550.30`. The gateway reserves each exact amount for one order and releases it at expiry or when a signed Android or manual confirmation succeeds. Released amounts are available for new orders. At a whole-rupee price, the payable amount is at most ₹0.99 above the requested amount. A rupee band has at most 99 available offsets. This is a low-volume checkout. For higher volume, use provider-issued per-order identifiers.
+Create returns `id`, your `reference`, `requestedAmount`, `payableAmount`, `checkoutUrl`, `expiresAt` and `matchUntil` (both five minutes after a new order is created) as Unix milliseconds, and for a payable order `upiUri` and `qr` (a PNG data URL). Redirect to the checkout link or display the returned QR on A. Render the **exact payable amount** to the customer. Amounts are strings in INR and the gateway computes in integer paise. New orders charge exactly the requested amount. Equal amounts are allowed concurrently. Match payments using the GWP reference, amount and time. Existing orders keep their original payable amounts on idempotent retries.
 
 Order status is `pending`, `expired`, `succeeded` or `failed`. Signed Android alerts can confirm a matching payment with `ANDROID_AUTO_CONFIRM=true`. Authenticated Gmail receipts can independently confirm the same order with `GMAIL_AUTO_CONFIRM=true`. The first valid source confirms the order and queues one success webhook. An alert with insufficient evidence leaves the order unpaid. When an amount previously confirmed by Gmail is reused, a later Android alert needs a payment time or checkout reference to distinguish it from the earlier credit.
 
@@ -55,7 +57,7 @@ The bundled 1.1 APK uses a new signing certificate. Before replacing 1.0, allow 
 
 Allow Paytm for Business to post notifications. Allow background data, unrestricted battery use and auto-start where available for both apps. Unlock once after a reboot. The observer listens while the screen is locked, briefly holds a partial wake lock to attempt HTTPS delivery and queues retries through Android JobScheduler. It cannot receive notifications that Android suppresses, and offline or battery-restricted devices can still be delayed. Its status shows the permission, queued count and last server result.
 
-Use an order's exact QR amount including paise. Check **Android observer → Notification logs** for payment time, notification post time and server arrival time in IST. A signed Paytm receipt with a valid payment time can match its original five-minute reservation even if the notification was posted after expiry, within the existing 24-hour limit. The gateway recognizes Hindi and English Paytm timestamps with optional comma and seconds. Whole-rupee transfers do not match QR reservations. Check ambiguous results against merchant records before using Verify. A successful HTTP response alone does not mean an order was paid.
+Use an order's exact QR amount including paise. Check **Android observer → Notification logs** for payment time, notification post time and server arrival time in IST. A signed Paytm receipt with a valid payment time can match its original five-minute reservation even if the notification was posted after expiry, within the existing 24-hour limit. The gateway recognizes Hindi and English Paytm timestamps with optional comma and seconds. Whole-rupee payments also require the GWP reference. Check ambiguous results against merchant records before using Verify. A successful HTTP response alone does not mean an order was paid.
 
 ## Gmail observer
 
@@ -65,7 +67,7 @@ Set `GMAIL_ALERT_SENDERS` to the exact sending addresses seen on genuine Paytm o
 
 For automatic confirmation, set `GMAIL_AUTO_CONFIRM=true` after validating a genuine credit template. New links display an ID like `GWP00000000000101`. The UPI QR and intent send it as the `tr` transaction reference and in the payment note. When Paytm for Business returns that ID in the email's **Order ID** field, the gateway looks up the order directly and checks its receiving account, exact amount from both subject and body, and IST payment window. A ₹1.00 credit cannot verify a ₹1.07 checkout. Set `GMAIL_PAYTM_MERCHANT_NAME` to the exact **In Account of** value if it differs from `PAYTM_PAYEE_NAME`. The sender must be allowlisted and pass Gmail DMARC.
 
-Older links issued without a gateway reference can still match a Paytm `MOB…` receipt when exactly one historical reservation matches the amount and time. New links require their own echoed ID for this receipt format. Other credit templates need a matching `Order <gateway ID or UUID>` note and a UTR/RRN to auto-confirm. Duplicate receipt IDs cannot confirm a second payment. The **Email verification** page shows recent results without exposing the email contents.
+Automatic confirmation requires the GWP reference. Review unreferenced receipts manually, including older MOB links. Other credit templates also require a UTR/RRN. Duplicate receipts cannot confirm a second payment.
 
 For prompt processing on receipt, enable authenticated Google Pub/Sub push:
 

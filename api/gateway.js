@@ -1,3 +1,7 @@
+import { waitUntil } from '@vercel/functions';
+import { scheduleBackups, runBackup } from '../server/backups.mjs';
+import { dueStage } from '../server/backup-time.mjs';
+import { sealHook } from '../server/site-hooks.mjs';
 import { randomBytes } from 'node:crypto';
 import QRCode from 'qrcode';
 import { androidAlert } from '../server/alerts.mjs';
@@ -94,7 +98,7 @@ function readAndroid(req, data, now) {
   };
 }
 
-export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent, dbConfigured, readSettings }) {
+export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent, dbConfigured, readSettings, scheduleBackups, runBackup }) {
   return async function handler(req, res) {
     res.setHeader('cache-control', 'no-store');
     const send = (code, data) => res.status(code).json(data);
@@ -149,7 +153,13 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         return send(201, { site: siteView(site), apiKey });
       }
       if (action === 'dashboard-site-update') {
-        const update = siteUpdate(payload(req));
+        const data = payload(req);
+        const update = siteUpdate(data);
+        if (update.operation === 'webhook' && data.signingSecret) {
+          const current = await store.site(update.id);
+          if (!current) throw problem(404, 'Website not found');
+          update.sealed = sealHook(current.id, current.origin, data.signingSecret);
+        }
         const apiKey = update.operation === 'rotate' ? newSiteKey(update.id) : null;
         const site = await store.updateSite({ ...update, ...(apiKey && { keyHash: digest(apiKey) }) });
         return send(200, { site: siteView(site), ...(apiKey && { apiKey }) });
@@ -165,6 +175,15 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         catch { console.error('Webhook attempt interrupted; retained for retry'); }
       };
       const scanGmail = () => deps.pollGmail(store, now, undefined, ids => Promise.all(ids.map(deliver)));
+
+      // Queue and status requests compete for the same two durable claims.
+      const checkBackup = order => {
+        const stage = dueStage(order, now);
+        if (stage && !order.backups?.[stage] && gmailAutoConfirm && deps.runBackup) {
+          waitUntil(deps.runBackup(store, settings, order.id, stage, now)
+            .catch(() => console.error('Gmail status backup failed')));
+        }
+      };
 
       if (action === 'dashboard-recheck') {
         const { id } = await getOrder(store, payload(req).id);
@@ -205,6 +224,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       }
       if (action === 'status') {
         const order = await merchantOrder(req, store, req.query.id);
+        checkBackup(order);
         if (req.query.qr === '1' && (order.siteId || order.source === 'garena-shop')) return send(200, await paymentInstructions(order, settings));
         if (order.source === 'garena-shop') return send(200, view(order, now));
         return send(200, merchantView(order, now));
@@ -221,6 +241,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
           throw problem(401, 'Invalid checkout token');
         }
         const order = await getOrder(store, data.id);
+        checkBackup(order);
         return send(200, { ...await paymentInstructions(order, settings),
           merchantName: order.account === settings.account ? settings.name : null,
           ...(order.siteName && { siteName: order.siteName }), ...(order.returnUrl && { returnUrl: order.returnUrl }) });
@@ -267,6 +288,9 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         siteId: site?.id, siteKeyHash, returnUrl: siteReturnUrl(data.returnUrl, site),
         reference: data.reference, amount: amountPaise(data.amount), customer, now, source
       });
+      if (created && gmailAutoConfirm && deps.scheduleBackups) {
+        waitUntil(deps.scheduleBackups(order).catch(() => console.error('Gmail scheduling failed')));
+      }
       return send(created ? 201 : 200, {
         ...await paymentInstructions(order, settings), customer: order.customer ?? null
       });

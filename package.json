@@ -12,8 +12,11 @@
     "test": "node --test"
   },
   "dependencies": {
+    "@vercel/functions": "^4.0.8",
+    "@vercel/queue": "^0.12.1",
     "google-auth-library": "11.4.1",
     "html-to-text": "10.0.1",
+    "ipaddr.js": "^2.5.0",
     "qrcode": "1.5.4",
     "write-excel-file": "4.1.1"
   }

@@ -65,7 +65,7 @@ export async function requireGmailPush(req, data, verifier = google) {
       !/^\d+$/.test(notification.historyId ?? '')) throw problem(400, 'Invalid Gmail push mailbox or history ID');
 }
 
-export async function pollGmail(store, now = Date.now(), fetcher = fetch, onVerified) {
+export async function pollGmail(store, now = Date.now(), fetcher = fetch, onVerified, target) {
   if (!process.env.GMAIL_REFRESH_TOKEN) return { enabled: false };
   const senders = (process.env.GMAIL_ALERT_SENDERS || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
   if (!senders.length || senders.some(s => !/^[\w.+-]+@[\w.-]+$/.test(s))) throw new Error('Gmail settings incomplete');
@@ -74,7 +74,7 @@ export async function pollGmail(store, now = Date.now(), fetcher = fetch, onVeri
   const deadline = Date.now() + 23_000;
   const headers = await gmailHeaders(fetcher);
   const known = await store.alerts() || {};
-  const after = Math.floor((now - 86_400_000) / 1000);
+  const after = Math.floor((target ? target.createdAt - 1000 : now - 86_400_000) / 1000);
   let pageToken;
   let observed = 0;
   let fetched = 0;
@@ -92,9 +92,11 @@ export async function pollGmail(store, now = Date.now(), fetcher = fetch, onVeri
       const full = await Promise.all(messages.slice(i, i + 8).map(({ id }) =>
         json(fetcher, API + '/messages/' + id + '?format=full', { headers })
       ));
-      const results = await store.observeBatch(full.map(message => ({
+      const events = full.map(message => ({
         source: 'gmail', eventId: message.id, evidence: gmailAlert(message, senders, merchant)
-      })), now);
+      })).filter(({ evidence }) => !target || (target.gatewayReference &&
+        (evidence?.gatewayReference ?? evidence?.paytmReceiptId?.toUpperCase()) === target.gatewayReference));
+      const results = events.length ? await store.observeBatch(events, now) : [];
       fetched += full.length;
       observed += results.filter(outcome => outcome.orderId).length;
       const eventIds = results.filter(outcome => outcome.result === 'succeeded' && outcome.eventId).map(outcome => outcome.eventId);

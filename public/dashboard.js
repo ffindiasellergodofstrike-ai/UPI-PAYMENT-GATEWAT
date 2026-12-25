@@ -44,6 +44,7 @@ function loginVisible(show) {
     $('modal').close();
     $('order-details-modal').close();
     $('site-key-modal').close();
+    $('hook-modal').close();
     $('site-key-value').value = '';
     $('site-list').replaceChildren();
     siteSnapshot = '';
@@ -262,13 +263,52 @@ function renderSites(sites) {
     title.textContent = site.name;
     origin.textContent = site.origin + (site.active ? '' : ' · Disabled');
     controls.className = 'heading-actions';
-    controls.append(button('Rotate key', () => {
+    if (site.webhookEnabled) origin.textContent += site.active ? ' · Webhook enabled' : ' · Webhook paused';
+    controls.append(button('Webhook', () => openHookSettings(site)), button('Rotate key', () => {
       if (window.confirm('Rotate the key for ' + site.name + '? Its current key will stop working.')) void updateSite(site.id, 'rotate');
     }), button(site.active ? 'Disable' : 'Enable', () => void updateSite(site.id, site.active ? 'disable' : 'enable')));
     row.append(title, origin, controls);
     return row;
   }));
 }
+
+function openHookSettings(site) {
+  const form = $('hook-form');
+  form.reset();
+  form.elements.id.value = site.id;
+  $('hook-url').value = site.webhookUrl;
+  $('hook-secret').required = !site.webhookConfigured;
+  $('hook-note').textContent = site.webhookConfigured
+    ? 'Leave blank to keep the saved secret. A new value replaces it for future deliveries and retries.'
+    : 'Paste the existing website secret (32–256 characters) or generate one.';
+  $('disable-hook').hidden = !site.webhookEnabled;
+  showMessage('hook-error');
+  $('hook-modal').showModal();
+}
+
+$('close-hook').onclick = () => $('hook-modal').close();
+$('hook-modal').addEventListener('close', () => $('hook-form').reset());
+$('copy-hook-url').onclick = () => copy($('hook-url').value);
+$('generate-hook').onclick = () => {
+  $('hook-secret').value = Array.from(crypto.getRandomValues(new Uint8Array(32)),
+    byte => byte.toString(16).padStart(2, '0')).join('');
+};
+$('copy-hook-secret').onclick = () => {
+  if ($('hook-secret').value) void copy($('hook-secret').value);
+  else showMessage('hook-error', 'Enter or generate a secret to copy.');
+};
+
+async function saveHook(data) {
+  await request('dashboard-site-update', { data });
+  $('hook-modal').close();
+  toast(data.operation === 'webhook' ? 'Webhook saved' : 'Webhook disabled');
+  await refresh();
+}
+onSubmit('hook-form', 'hook-error', data => saveHook({ ...data, operation: 'webhook' }));
+$('disable-hook').onclick = () => {
+  void saveHook({ id: $('hook-form').elements.id.value, operation: 'webhook-off' })
+    .catch(error => showMessage('hook-error', error.message));
+};
 
 function showSiteKey({ site, apiKey }) {
   if (!state.signedIn || !apiKey) return;
@@ -531,7 +571,7 @@ $('verify-api-example').textContent = [
   "curl -X POST '" + location.origin + "/api/gateway?action=verify' \\",
   '  -H "Authorization: Bearer $GATEWAY_API_KEY" \\',
   "  -H 'Content-Type: application/json' \\",
-  '  -d \'{"id":"GWP00000000000101","reference":"A-1234","payableAmount":"550.30","currency":"INR"}\''
+  '  -d \'{"id":"GWP00000000000101","reference":"A-1234","payableAmount":"550.00","currency":"INR"}\''
 ].join('\n');
 $('copy-verify-example').addEventListener('click', () => copy($('verify-api-example').textContent));
 void refresh();
