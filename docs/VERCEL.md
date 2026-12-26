@@ -57,7 +57,7 @@ Run `TEST_LOCAL_RTDB=1 npm test` with a local Realtime Database emulator listeni
 
 ## Supabase and four Firebase databases
 
-The default mode is `GATEWAY_STORAGE_MODE=firebase`, including when unset. This preserves the current Firebase ledger and Gmail cursor until a separate cutover. Production builds run `scripts/check-storage.mjs` after unit tests. It writes and reads one health timestamp in each database and exercises a transient Supabase row. A missing connection or repeated RTDB root blocks deployment. An administrator can repeat the check with POST `/api/gateway?action=storage-check` and the gateway admin bearer. The response contains booleans only.
+Production defaults to Supabase. Keep the original Firebase ledger as a snapshot only. Local development defaults to Firebase. Production builds run `scripts/check-storage.mjs` after unit tests. It writes and reads one health timestamp in each database and exercises a transient Supabase row. A missing connection or repeated RTDB root blocks deployment. An administrator can repeat the check with POST `/api/gateway?action=storage-check` and the gateway admin bearer. The response contains booleans only.
 
 Use the original Firebase credentials and three additional sets of `FIREBASE_N_DATABASE_URL`, `FIREBASE_N_CLIENT_EMAIL`, `FIREBASE_N_PRIVATE_KEY` for N = 2, 3 and 4. Configure private server-only RTDB rules. For Supabase set the project root HTTPS `SUPABASE_URL` and server-side `SUPABASE_SERVICE_ROLE_KEY`. Apply the SQL in `supabase/migrations` to the dedicated project. Use neither the public anon key nor a browser key.
 

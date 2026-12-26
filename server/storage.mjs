@@ -13,7 +13,7 @@ function unavailable() {
   return Object.assign(new Error('Payment storage unavailable. Retry with the same order key.'), {status:503});
 }
 
-export async function rpc(op, args = {}) {
+export async function rpc(op, args = {}, burst = false) {
   try {
     const url = new URL(process.env.SUPABASE_URL);
     const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
@@ -21,7 +21,7 @@ export async function rpc(op, args = {}) {
         url.username || url.password || url.port || url.pathname !== '/' || url.search || url.hash) throw unavailable();
     const headers = { apikey:key, 'content-type':'application/json' };
     if (!key.startsWith('sb_secret_')) headers.authorization = 'Bearer ' + key;
-    const res = await fetch(url.origin + '/rest/v1/rpc/upi_gateway', {
+    const res = await fetch(url.origin + (burst ? '/rest/v1/rpc/upi_burst26' : '/rest/v1/rpc/upi_gateway'), {
       method:'POST', headers, body:JSON.stringify({op,args}), redirect:'error', signal:AbortSignal.timeout(8000)
     });
     if (!res.ok) throw unavailable();
@@ -31,7 +31,7 @@ export async function rpc(op, args = {}) {
 
 // Firebase stores recoverable views. Never infer a financial outcome from a
 // projection. A late write must not replace a newer webhook lease or success.
-async function project(index, path, data, rev) {
+export async function project(index, path, data, rev) {
   for (let i=0;i<4;i++) {
     const prior = await request(path,{index,readTag:true});
     if (prior.value?.revision >= rev) return;

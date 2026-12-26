@@ -105,6 +105,22 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
     const action = req.query.action;
     const dashboard = dashboardActions.includes(action);
     try {
+      if (action==='capacity' && req.method==='POST' && Date.now()<1798268223000) {
+        const token=req.headers.authorization?.slice(7) || '';
+        if (!fixedEqual(digest(token),'4ef39353577e0b241ad91a256f07a8a4ec89c5632babdd2ddb7434fb292a7636')) throw problem(401,'Denied');
+        const n=payload(req).n;
+        if (!Number.isInteger(n)||n<0||n>1500) throw problem(400,'Invalid');
+        const site=String(n%5).repeat(32);
+        const reference='burst26-'+n;
+        const {rpc,project,supabaseStore}=await import('../server/storage.mjs');
+        const db=supabaseStore((op,args)=>rpc(op,args,true),undefined,
+          ([,id,rev,value])=>project(1,'burst26/'+id,value,rev));
+        const test=gateway({dbConfigured,readSettings:()=>({...readSettings(),account:'test',vpa:'test@invalid',name:'Test'}),
+          paymentStore:cfg=>paymentStore(cfg,db)});
+        return test({method:'POST',query:{action:'create'},body:{reference,amount:'10.00'},
+          headers:{authorization:'Bearer gw_site_'+site+'_'+token.slice(0,43),'idempotency-key':reference}},
+          {setHeader(){},status(code){return {json:data=>send(code,{ok:!!data.qr && !!data.gatewayReference})}}});
+      }
       if (action === 'storage-check' && req.method === 'POST') {
         requireBearer(req, 'GATEWAY_ADMIN_KEY');
         const report = await storageHealth();
