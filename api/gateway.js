@@ -53,9 +53,9 @@ async function merchantIdentity(req, store) {
   return { source, site };
 }
 
-async function merchantOrder(req, store, id, allowGatewayReference = false) {
+async function merchantOrder(req, store, id) {
   const { source, site } = await merchantIdentity(req, store);
-  const order = allowGatewayReference && typeof id === 'string' && gatewayReferencePattern.test(id)
+  const order = typeof id === 'string' && gatewayReferencePattern.test(id)
     ? await store.getByGatewayReference(id) : await getOrder(store, id);
   if (!order || (order.siteId ?? null) !== (site?.id ?? null) ||
       (order.source === 'garena-shop') !== (source === 'garena-shop')) throw problem(404, 'Order not found');
@@ -258,7 +258,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       }
       if (action === 'verify') {
         const data = payload(req);
-        const order = await merchantOrder(req, store, data.id, true);
+        const order = await merchantOrder(req, store, data.id);
         if (typeof data.reference !== 'string' || !referencePattern.test(data.reference) || data.currency !== 'INR') {
           throw problem(400, 'Provide the original order reference, payable amount, and INR currency');
         }
@@ -330,7 +330,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         siteId, siteKeyHash, returnUrl: siteReturnUrl(data.returnUrl, siteId),
         reference: data.reference, amount: amountPaise(data.amount), customer, now, source
       }, timings);
-      if (created && gmailAutoConfirm && deps.scheduleBackups) {
+      if (gmailAutoConfirm && deps.scheduleBackups && order.status === 'pending' && order.expiresAt > Date.now()) {
         waitUntil(deps.scheduleBackups(order).catch(() => console.error('Gmail scheduling failed')));
       }
       const qrStarted = performance.now();

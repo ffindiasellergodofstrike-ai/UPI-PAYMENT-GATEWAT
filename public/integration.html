@@ -40,13 +40,13 @@ Content-Type: application/json
 {"id":"GWP00000000000101","reference":"cart-101",
  "payableAmount":"499.00","currency":"INR"}</pre>
 <p>केवल <code>verified: true</code> और सही order, reference, amount व currency पर fulfil करें। Database transaction में event ID और gateway order ID को unique रखें। Duplicate delivery पर दोबारा credit न दें। सुरक्षित रूप से record होने पर 2xx दें। Temporary failure पर retry के लिए 5xx दें।</p>
-<p>Checkout खुला हो तो server से उसी bearer key पर <code>GET /api/gateway?action=status&amp;id=&lt;UUID&gt;</code> लगभग हर 5 सेकंड में देखें। Webhook के बाद भी अंतिम server status जाँचें। Success पर polling रोकें। Pending या expired को paid न मानें। देर से आई receipt का reconciliation रखें।</p></section>
+<p>Webhook मिलने पर server से payment verify करें। Webhook में देरी हो तो उसी bearer key से <code>GET /api/gateway?action=status&amp;id=&lt;UUID या GWP&gt;</code> पर fallback status check करें। Pending या expired को paid न मानें। देर से आई receipt का reconciliation रखें।</p></section>
 <section id="check"><h2>4. Go-live जाँच और समस्या समाधान</h2>
 <p>Website API key से test order बनाएँ। Dashboard का manual link इस जाँच के लिए सही नहीं है। अधिकृत test payment के बाद gateway में succeeded, receiver logs में POST 2xx, verify में true और website में एक ही credit देखें।</p>
 <ul><li><b>Save अटका</b> — पहले Check saved status देखें। तुरंत नया secret generate न करें। Session expire हो तो फिर login करें। Enabled दिखने से यह साबित नहीं होता कि दोनों ओर वही secret है। कॉपी खो गई हो तो दोनों तरफ एक नया secret साथ में लगाएँ।</li>
 <li><b>401 / 403</b> — create में website key और webhook में signature, clock, raw body व deployed secret जाँचें।</li>
 <li><b>404 / redirect</b> — production domain और POST path जाँचें। Verify में सही site key व order ID देखें। <b>409</b> पर stored reference, amount और attempt key जाँचें।</li>
-<li><b>Gateway pending</b> — Paytm receipt पर GWP ID, amount और payment time जाँचें। Gmail push और watch देखें। Pending QR के backup checks के लक्ष्य 3:00 और 4:58 हैं। Queue में देरी हो सकती है। Website webhook gateway के successful होने के बाद जाता है।</li></ul></section>
+<li><b>Gateway pending</b> — Paytm receipt पर GWP ID, amount और payment time जाँचें। Gmail push और watch देखें। Mailbox recovery तीन मिनट के साझा slots में चलती है। Website webhook gateway के paid status save करने के बाद queue में जाता है।</li></ul></section>
 <section id="gateway"><h2>5. Gateway ENV · एक बार का setup</h2>
 <p>ये केवल gateway project के Production environment में रखें। चालू setup में मौजूदा values बनाए रखें। बदलाव पर gateway redeploy करें।</p>
 <ul><li><code>APP_BASE_URL</code> में gateway HTTPS origin, <code>PAYTM_UPI_ID</code> में receiving VPA और <code>PAYTM_PAYEE_NAME</code> में payee name रखें। Setup पूरा होने पर <code>GATEWAY_V2_ENABLED=true</code> करें।</li>

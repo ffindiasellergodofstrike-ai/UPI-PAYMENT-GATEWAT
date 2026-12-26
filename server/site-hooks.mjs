@@ -41,18 +41,24 @@ export function openHook(site) {
 
 // Connect to the checked IP while preserving the registered hostname for TLS.
 // Never follow redirects or forward a payment to a private address.
-export async function postSiteHook(url, options) {
-  const { hostname } = new URL(url);
-  const addresses = await lookup(hostname, { all: true });
-  const target = addresses.find(({ address }) => ipaddr.parse(address).range() === 'unicast');
-  if (!target) throw new Error('No public destination');
+export async function postSiteHook(url, options, { resolveHost = lookup, connect = request } = {}) {
+  hookUrl(new URL(url).origin);
   return new Promise((resolve, reject) => {
     options.signal.throwIfAborted();
-    const req = request(url, {
-      ...options, agent: false, family: target.family,
-      lookup: (_host, _options, cb) => cb(null, target.address, target.family)
+    const req = connect(url, {
+      ...options, agent: false, autoSelectFamily: true,
+      lookup: (hostname, lookupOptions, callback) => {
+        resolveHost(hostname, { all: true }).then(addresses =>
+          addresses.filter(({ address }) => ipaddr.parse(address).range() === 'unicast')
+        ).then(publicAddresses => {
+          if (!publicAddresses.length) return callback(new Error('No public destination'));
+          if (lookupOptions.all) callback(null, publicAddresses);
+          else callback(null, publicAddresses[0].address, publicAddresses[0].family);
+        }, callback);
+      }
     }, response => {
-      resolve({ ok: response.statusCode >= 200 && response.statusCode < 300, headers: response.headers });
+      resolve({ ok: response.statusCode >= 200 && response.statusCode < 300,
+        status: response.statusCode, headers: response.headers });
       response.destroy();
     });
     req.on('error', reject);

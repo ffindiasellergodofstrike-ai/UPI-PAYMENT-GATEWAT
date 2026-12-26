@@ -42,7 +42,11 @@ function fixture(count) {
     return paytmReceipt({ id:String(i), paytmId:ledger.orders[id].gatewayReference, html:i%2===0 });
   });
   const store = paymentStore(config, {
-    async get(path) { assert.equal(path,'checkoutV2/alerts'); return structuredClone(ledger.alerts); },
+    async get(path) {
+      if (path==='checkoutV2/alerts') return structuredClone(ledger.alerts);
+      assert.match(path,/^checkoutV2\/outbox\//);
+      return structuredClone(ledger.outbox[path.split('/').at(-1)]);
+    },
     async transaction(path,mutate) {
       assert.equal(path,'checkoutV2');
       return { value:mutate(ledger) ?? ledger };
@@ -80,7 +84,11 @@ function fixture(count) {
       return Response.json(messages[Number(id)]);
     }
   };
-  const run = () => syncMailbox(store, async ids => notifications.push(...ids), options);
+  const publishEvents = async ids => {
+    notifications.push(...ids);
+    for (const id of ids) ledger.outbox[id].attempts = 1;
+  };
+  const run = (deliver = publishEvents) => syncMailbox(store, deliver, options);
   return { ledger, run, reads, notifications, pending, options,
     advance:seconds=>{ time+=1000*seconds; }, state:()=>state };
 }
@@ -119,6 +127,19 @@ test('failed reads release the lease and replay without duplicate events', async
   await f.run();
   assert.equal(f.notifications.length,16);
   assert.equal(new Set(f.notifications).size,16);
+});
+
+test('a webhook queue outage replays the saved confirmation without rereading the receipt', async () => {
+  const f = fixture(1);
+  await assert.rejects(f.run(async () => { throw new Error('webhook queue unavailable'); }), /webhook queue unavailable/);
+  const [eventId] = Object.keys(f.ledger.outbox);
+  assert.ok(eventId);
+  assert.equal(f.ledger.orders['order-0'].status, 'succeeded');
+  assert.equal(f.state().cursor.since, undefined);
+  await f.run();
+  assert.deepEqual(f.notifications, [eventId]);
+  assert.equal(f.reads.length, 1);
+  assert.equal(f.state().cursor.since, '101');
 });
 
 test('expired history falls back to a full sync, then consumes paginated new history', async () => {

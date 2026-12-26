@@ -229,6 +229,12 @@ export function paymentStore(settings, db = distributed() ? supabaseStore() : { 
     syncTransaction: db.reserveAtomic ? db.transaction : undefined,
     knownAlerts: db.knownAlerts,
     dueEvents: db.dueEvents,
+    async pendingWebhookIds(ids, now) {
+      const events = db.outboxEvents ? await db.outboxEvents(ids) :
+        await Promise.all(ids.map(async id => [id, await db.get(ROOT + '/outbox/' + id)]));
+      return events.filter(([, event]) => event?.attempts === 0 && event.nextAt <= now &&
+        !event.deliveredAt && !event.failedAt).map(([id]) => id);
+    },
     alerts() { return db.get(ROOT + '/alerts'); },
     orders() { return db.get(ROOT + '/orders'); },
     async fail(id, now = Date.now()) {

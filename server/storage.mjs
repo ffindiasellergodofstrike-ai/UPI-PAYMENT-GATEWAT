@@ -285,6 +285,7 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
       return k ? (await read([[b,k]]))[0]?.[3] ?? null : page(b);
     },
     async knownAlerts(ids) { return unpack(await read(ids.map(id=>['alerts',id]))).alerts || {}; },
+    async outboxEvents(ids) { return (await read(ids.map(id=>['outbox',id]))).map(([,id,,event])=>[id,event]); },
     dueEvents:now=>page('outbox',now),
     async runProjectionWorker() {
       const path = 'checkoutV2/slots/projection-worker';
