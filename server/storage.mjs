@@ -230,3 +230,11 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
     }
   };
 }
+
+// Temporary gate while replacing the legacy deployment. Only transition forward.
+export async function allowTraffic() {
+  if (process.env.VERCEL_ENV !== 'production' || distributed()) return;
+  const rows=await rpc('read',[['migration','freeze'],['migration','ready']]);
+  if (rows.some(r=>r[1]==='ready')) process.env.GATEWAY_STORAGE_MODE='supabase';
+  else if (rows.length) throw unavailable();
+}
