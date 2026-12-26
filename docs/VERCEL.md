@@ -82,3 +82,27 @@ The single-order RPC remains available for small volumes and a bounded retry.
 The local queue allows 48 active reservations and at most 1,600 waiting for 11 seconds.
 It is not a global capacity guarantee. Keep the same Idempotency-Key and body
 when retrying a lost response or a transient 502/503. Respect Retry-After.
+
+### Nightly archive
+
+Apply 20261226132100_archive.sql after the ledger migration. This disables the old
+prune command. The archive route requires CRON_SECRET and Supabase storage.
+Configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Production and redeploy.
+Start the bot from the intended private Telegram account first. The workbook
+includes personal details. Never use a shared or group chat.
+
+Vercel runs /api/archive at 20:30 UTC (02:00 IST, subject to scheduler jitter).
+The old maintenance schedule remains separate. No action is required on the phone.
+Each run takes up to 3,000 oldest eligible records in one XLSX. The clock starts
+at success, failure or expiry. Review holds, unsynced projections, open hooks
+and hooks completed less than 72 hours ago stay online. Telegram must return
+the target private chat, document name, size, file ID and message ID.
+A timeout may cause a duplicate workbook on the next run, never deletion without
+a receipt. An interrupted Firebase purge resumes from the committed ID list.
+The original checkoutV2 snapshot loses corresponding records too. Never use it
+for a live rollback. Site credentials, mailbox state and payment reference
+claims stay intact. Archived orders disappear from API lookups and dashboard
+totals. Telegram Excel is a report, not a full restore image.
+If logs show a failed archive, check Telegram availability and inspect only
+the lease deadline, completion timestamp and pending count in archive_job.
+Never clear pending manually.

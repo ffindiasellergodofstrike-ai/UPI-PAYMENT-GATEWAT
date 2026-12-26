@@ -28,8 +28,8 @@ export async function rpc(op, args = {}, timeoutMs = 8000) {
   const signal = AbortSignal.timeout(timeoutMs);
   let res;
   try {
-    res = await fetch(url.origin + '/rest/v1/rpc/' + (op==='reserveBatch' ? 'upi_gateway_reserve_batch' : reserve ? 'upi_gateway_reserve' : 'upi_gateway'), {
-      method:'POST', headers, body:JSON.stringify(reserve ? {args} : {op,args}), redirect:'error', signal
+    res = await fetch(url.origin + '/rest/v1/rpc/' + (op==='archive' ? 'upi_archive' : op==='reserveBatch' ? 'upi_gateway_reserve_batch' : reserve ? 'upi_gateway_reserve' : 'upi_gateway'), {
+      method:'POST', headers, body:JSON.stringify(reserve ? {args} : {op:op==='archive' ? args.phase : op,args}), redirect:'error', signal
     });
   } catch {
     throw unavailable(signal.aborted ? 'supabase_timeout' : 'supabase_network', { retryAfter: 1 });
@@ -332,7 +332,6 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
     },
     async maintain() {
       const report=await drainProjections();
-      await call('prune');
       background(heartbeat('maintenance',report));
       return report;
     }

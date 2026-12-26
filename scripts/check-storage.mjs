@@ -15,6 +15,8 @@ if (process.env.VERCEL_ENV === 'production') {
   const {rpc}=await import('../server/storage.mjs');
   const {paymentStore}=await import('../server/payments.mjs');
   if (!(await rpc('reserve',{check:true})).ready) throw Error('Apply the atomic reservation migration before deploying.');
+  if ((await rpc('archive',{phase:'check'})).version!==1) throw Error('Apply archive migration.');
+  console.log('Archive configuration',process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID ? 'present' : 'paused');
   const checks=await rpc('reserveBatch',[{check:true},{check:true}]);
   if (checks.length!==2 || !checks.every(item=>item.ready)) throw Error('Apply batch reservation migration.');
   const entries=await rpc('page',{bucket:'orders'});

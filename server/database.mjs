@@ -59,9 +59,9 @@ async function token(index) {
 }
 
 export async function request(path, { index = 1, method = 'GET', data, etag, query, readTag = false } = {}) {
-  if (!/^[a-zA-Z0-9_/-]+$/.test(path)) throw Error('Invalid database path');
+  if (!(path==='' && method==='PATCH') && !/^[a-zA-Z0-9_/-]+$/.test(path)) throw Error('Invalid database path');
   const { url } = firebaseConfig(index);
-  const endpoint = new URL(url + '/upigateway/' + path + '.json');
+  const endpoint = new URL(url + '/upigateway' + (path ? '/' + path : '') + '.json');
   for (const [key, value] of Object.entries(query || {})) endpoint.searchParams.set(key, String(value));
   const headers = { Authorization: 'Bearer ' + await token(index), 'Content-Type': 'application/json' };
   if (readTag) headers['X-Firebase-ETag'] = 'true';

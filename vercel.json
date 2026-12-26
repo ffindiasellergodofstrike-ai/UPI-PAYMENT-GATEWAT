@@ -19,6 +19,7 @@
       "maxDuration": 60,
       "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "gateway-storage-projections" }]
     },
+    "api/archive.js": { "maxDuration": 60 },
     "api/maintenance.js": {
       "maxDuration": 60
     }
@@ -47,6 +48,7 @@
     }
   ],
   "crons": [
+    { "path": "/api/archive", "schedule": "30 20 * * *" },
     {
       "path": "/api/maintenance",
       "schedule": "17 21 * * *"
