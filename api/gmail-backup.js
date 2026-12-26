@@ -3,7 +3,7 @@ import { QueueClient } from '@vercel/queue';
 import { settings } from '../server/config.mjs';
 import { paymentStore } from '../server/payments.mjs';
 import { syncMailbox } from '../server/backups.mjs';
-import { sendEvent } from '../server/webhooks.mjs';
+import { queueVerifiedEvents } from '../server/webhooks.mjs';
 
 const queue = new QueueClient();
 export default queue.handleNodeCallback(async ({ kind, id }) => {
@@ -12,6 +12,6 @@ export default queue.handleNodeCallback(async ({ kind, id }) => {
   if (process.env.GATEWAY_V2_ENABLED !== 'true' || process.env.GMAIL_AUTO_CONFIRM !== 'true') return;
   const config = settings();
   const store = paymentStore(config);
-  const report = await syncMailbox(store, ids => Promise.all(ids.map(event => sendEvent(store, config, event))));
+  const report = await syncMailbox(store, ids => queueVerifiedEvents(ids, store, config));
   if (distributed() && report) defer(heartbeat('gmail',report));
 });

@@ -2,7 +2,7 @@ import { storageHealth } from '../server/storage.mjs';
 import { waitUntil } from '@vercel/functions';
 import { scheduleBackups, enqueueSync } from '../server/backups.mjs';
 import { openHook, sealHook } from '../server/site-hooks.mjs';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { qrDataUrl } from '../server/qr.mjs';
 import { androidAlert } from '../server/alerts.mjs';
 import { fixedEqual, mac, requireBearer, secret, settings as readSettings, verificationModes } from '../server/config.mjs';
@@ -32,19 +32,25 @@ function payload(req) {
   return data;
 }
 
-// Garena Shop polls its own orders. It has no access to the other merchant's data.
-async function merchantIdentity(req, store) {
+function merchantCredential(req) {
   const bearer = req.headers.authorization;
   if (typeof bearer === 'string' && bearer.startsWith('Bearer gw_site_')) {
     const { id, keyHash } = siteCredential(bearer.slice(7));
-    const site = await store.site(id);
-    if (!site?.active || !fixedEqual(keyHash, site.keyHash)) throw problem(401, 'Unauthorized');
-    return { source: 'storefront', site, siteKeyHash: keyHash };
+    return { source: 'storefront', siteId: id, siteKeyHash: keyHash };
   }
   const shopKey = secret('GARENA_SHOP_API_KEY', false);
   if (shopKey && fixedEqual(bearer, 'Bearer ' + shopKey)) return { source: 'garena-shop' };
   requireBearer(req, 'GATEWAY_API_KEY');
   return { source: 'api' };
+}
+
+// Garena Shop polls its own orders. It has no access to the other merchant's data.
+async function merchantIdentity(req, store) {
+  const { source, siteId, siteKeyHash } = merchantCredential(req);
+  if (!siteId) return { source };
+  const site = await store.site(siteId);
+  if (!site?.active || !fixedEqual(siteKeyHash, site.keyHash)) throw problem(401, 'Unauthorized');
+  return { source, site };
 }
 
 async function merchantOrder(req, store, id, allowGatewayReference = false) {
@@ -67,7 +73,7 @@ async function getOrder(store, id) {
   return order;
 }
 
-async function paymentInstructions(order, settings) {
+function paymentInstructions(order, settings) {
   const result = { ...view(order), checkoutUrl: settings.origin + '/checkout.html#' + order.id + '.' + checkoutToken(order.id) };
   if (order.status !== 'pending' || result.status !== 'pending' || order.account !== settings.account) return result;
   const args = new URLSearchParams({
@@ -101,8 +107,22 @@ function readAndroid(req, data, now) {
 export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent, dbConfigured, readSettings, scheduleBackups, enqueueSync }) {
   return async function handler(req, res) {
     res.setHeader('cache-control', 'no-store');
-    const send = (code, data) => res.status(code).json(data);
     const action = req.query.action;
+    const isCreate = action === 'create' || action === 'dashboard-create';
+    const started = performance.now();
+    const timings = isCreate ? {} : undefined;
+    const requestId = isCreate ? randomUUID() : undefined;
+    const vercelId = /^[\w:.-]{1,140}$/.test(req.headers?.['x-vercel-id'] || '') ? req.headers['x-vercel-id'] : undefined;
+    if (requestId) res.setHeader('x-gateway-request-id', requestId);
+    const send = (code, data) => {
+      const durationMs = Math.round(performance.now() - started);
+      if (isCreate && (code >= 500 || durationMs >= 1000 || timings.supabaseAttempts > 1 ||
+          process.env.GATEWAY_TRACE_CREATES === 'true')) {
+        const log = code >= 500 ? console.warn : console.info;
+        log(JSON.stringify({ event: 'gateway.create', requestId, vercelId, action, status: code, durationMs, ...timings }));
+      }
+      return res.status(code).json(data);
+    };
     const dashboard = dashboardActions.includes(action);
     try {
       if (action === 'storage-check' && req.method === 'POST') {
@@ -292,14 +312,12 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
 
       secret('GATEWAY_SIGNING_SECRET');
       const data = payload(req);
-      let identity = dashboard ? { source: 'dashboard' } : await merchantIdentity(req, store);
+      let identity = dashboard ? { source: 'dashboard' } : merchantCredential(req);
       if (dashboard && data.siteId) {
         if (typeof data.siteId !== 'string' || !/^[a-f0-9]{32}$/.test(data.siteId)) throw problem(400, 'Invalid website');
-        const site = await store.site(data.siteId);
-        if (!site?.active) throw problem(400, 'Choose an active website');
-        identity = { source: 'dashboard', site };
+        identity = { source: 'dashboard', siteId: data.siteId };
       }
-      const { source, site, siteKeyHash } = identity;
+      const { source, siteId, siteKeyHash } = identity;
       const key = req.headers['idempotency-key'];
       if (typeof key !== 'string' || !referencePattern.test(key) || typeof data.reference !== 'string' ||
           !referencePattern.test(data.reference) || (data.currency !== undefined && data.currency !== 'INR')) {
@@ -308,17 +326,24 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       const customer = customerDetails(data.customer);
       const { order, created } = await store.create({
         // Slash is outside the public idempotency key alphabet.
-        key: site ? 'website/' + site.id + '/' + key : source === 'garena-shop' ? 'garena-shop/' + key : key,
-        siteId: site?.id, siteKeyHash, returnUrl: siteReturnUrl(data.returnUrl, site),
+        key: siteId ? 'website/' + siteId + '/' + key : source === 'garena-shop' ? 'garena-shop/' + key : key,
+        siteId, siteKeyHash, returnUrl: siteReturnUrl(data.returnUrl, siteId),
         reference: data.reference, amount: amountPaise(data.amount), customer, now, source
-      });
+      }, timings);
       if (created && gmailAutoConfirm && deps.scheduleBackups) {
         waitUntil(deps.scheduleBackups(order).catch(() => console.error('Gmail scheduling failed')));
       }
-      return send(created ? 201 : 200, {
-        ...await paymentInstructions(order, settings), customer: order.customer ?? null
-      });
+      const qrStarted = performance.now();
+      const instructions = paymentInstructions(order, settings);
+      timings.qrMs = Math.round(performance.now() - qrStarted);
+      return send(created ? 201 : 200, { ...instructions, customer: order.customer ?? null });
     } catch (error) {
+      if (isCreate) {
+        timings.failure = error.reason || (error.status ? 'request_rejected' : 'internal');
+        if (error.httpStatus) timings.supabaseStatus = error.httpStatus;
+        if (error.upstreamCode) timings.supabaseCode = error.upstreamCode;
+        if (error.retryAfter) res.setHeader('retry-after', String(error.retryAfter));
+      }
       if (!error.status) console.error('Gateway request failed', { action, name: error.name });
       return send(error.status || 500, { error: error.status ? error.message : 'Gateway request failed' });
     }

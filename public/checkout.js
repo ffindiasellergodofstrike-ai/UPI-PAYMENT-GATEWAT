@@ -15,6 +15,7 @@ function updateTimer() {
     $('intent').removeAttribute('href');
     showStatus('QR expired. Use Check payment status if you already paid.');
   }
+  return seconds === 0;
 }
 
 function showStatus(message) {
@@ -72,7 +73,7 @@ async function check() {
       $('check').hidden = true;
       done = true;
     } else if (order.status === 'expired') {
-      showStatus('QR expired. Already paid? We’ll keep checking while this page is open.');
+      showStatus('QR expired. Use Check payment status if you already paid.');
     } else if (order.status === 'failed') {
       showStatus('This payment link is closed. Ask the merchant for a new link if you still need to pay.');
     } else if (order.status === 'pending' && !order.upiUri) {
@@ -88,8 +89,7 @@ async function check() {
       showStatus('Payment is currently unavailable.');
     }
   } catch (error) {
-    current = null;
-    showStatus(error.name === 'TimeoutError' ? 'Status check timed out. We’ll try again.' : error.message);
+    showStatus(error.name === 'TimeoutError' ? 'Status check timed out. Use Check payment status to try again.' : error.message);
     $('payment').hidden = true;
     $('intent').removeAttribute('href');
     $('check').hidden = false;
@@ -101,18 +101,17 @@ async function check() {
 
 $('check').addEventListener('click', check);
 if (/^[a-f0-9-]{36}$/.test(id || '') && /^[a-f0-9]{64}$/.test(token || '')) {
-  let lastCheck = 0;
-  function poll() {
-    if (done || busy || document.hidden) return;
-    lastCheck = Date.now();
-    void check();
-  }
-  poll();
-  document.addEventListener('visibilitychange', poll);
-  const ticker = setInterval(() => done ? clearInterval(ticker) : updateTimer(), 1000);
-  const interval = setInterval(() => {
-    if (done) clearInterval(interval);
-    else if (Date.now() - lastCheck >= (current?.status === 'expired' ? 10_000 : 4000)) poll();
+  void check();
+  setTimeout(() => {
+    if (!current || current.status === 'pending') void check();
+  }, 30_000);
+  let expiryChecked = false;
+  const ticker = setInterval(() => {
+    if (done || ['expired', 'failed'].includes(current?.status)) clearInterval(ticker);
+    else if (updateTimer() && !busy && !expiryChecked) {
+      expiryChecked = true;
+      void check();
+    }
   }, 1000);
 } else {
   $('amount').textContent = 'Invalid payment link';

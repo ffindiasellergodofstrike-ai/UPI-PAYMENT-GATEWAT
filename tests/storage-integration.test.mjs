@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import test from 'node:test';
+import { gateway } from '../api/gateway.js';
 import { paymentStore, digest } from '../server/payments.mjs';
 import { storageHealth, rpc, supabaseStore, distributed } from '../server/storage.mjs';
 import { copyRecords } from '../scripts/migrate-ledger.mjs';
 import { sendEvent } from '../server/webhooks.mjs';
-import { qrDataUrl } from '../server/qr.mjs';
 import { sealHook } from '../server/site-hooks.mjs';
 
 test('unknown storage selection fails closed',()=>{
@@ -43,6 +43,7 @@ test('real PostgREST, PostgreSQL and four local RTDB namespaces', {
   Object.assign(process.env,{SUPABASE_URL:'https://demo.supabase.co',SUPABASE_SERVICE_ROLE_KEY:'sb_secret_mock',
     GATEWAY_SIGNING_SECRET:'gw-'.repeat(16)});
   let failed=0;
+  let droppedReply;
   t.mock.method(globalThis,'fetch',async(target,options)=>{
     const u=new URL(target);
     if(u.hostname==='oauth2.googleapis.com'){
@@ -53,6 +54,14 @@ test('real PostgREST, PostgreSQL and four local RTDB namespaces', {
       assert.equal(options.headers.apikey,'sb_secret_mock');
       const res=await local('http://127.0.0.1:3180'+u.pathname.slice('/rest/v1'.length),options);
       if(!res.ok) console.error('local PostgREST',await res.clone().text());
+      if (droppedReply && u.pathname.endsWith('/upi_gateway_reserve') &&
+          JSON.parse(options.body).args?.key === droppedReply.key && !droppedReply.id) {
+        const saved = await res.json();
+        assert.equal(saved.created, true);
+        droppedReply.id = saved.order.id;
+        droppedReply.ref = saved.order.gatewayReference;
+        throw new TypeError('Simulated lost response after commit');
+      }
       return res;
     }
     const index=Number(/^demo-([1-4])\.firebaseio\.com$/.exec(u.hostname)?.[1]);
@@ -66,12 +75,14 @@ test('real PostgREST, PostgreSQL and four local RTDB namespaces', {
   assert.ok(health.distinct && health.supabase);
   if (!health.migrated) {
     await assert.rejects(supabaseStore().get('checkoutV2/orders/x'),{status:503});
+    assert.deepEqual(await rpc('reserve',{check:true}),{error:'not_ready'});
     await rpc('commit',[['migration','ready',0,{at:Date.now()}]]);
   }
+  assert.deepEqual(await rpc('reserve',{check:true}),{ready:true});
   const jobs=[];
   const db=supabaseStore(rpc,task=>jobs.push(task));
   const finish=()=>Promise.all(jobs.splice(0));
-  const settings={account:'mock',gmailAutoConfirm:true};
+  const settings={account:'mock',gmailAutoConfirm:true,vpa:'fixture@paytm',name:'Fixture',origin:'https://gateway.example'};
   const store=paymentStore(settings,db);
   const siteId=digest(ns).slice(0,32), origin='https://demo.example';
   const site={id:siteId,origin,active:true,name:'Demo',keyHash:'mock',
@@ -88,6 +99,20 @@ test('real PostgREST, PostgreSQL and four local RTDB namespaces', {
   await finish();
   assert.equal((await get(1,'pending/'+order.id)).status,'pending');
   await assert.rejects(store.create({...input,amount:50000}),{status:409});
+  const newKey = ns+'-dropped';
+  await assert.rejects(store.create({...input,key:newKey,siteKeyHash:'wrong'}),{status:401});
+  await assert.rejects(store.create({...input,key:newKey,returnUrl:'https://elsewhere.example'}),{status:400});
+  droppedReply = { key: digest(newKey) };
+  const timings = {};
+  const recovered = await store.create({...input,key:newKey,returnUrl:origin+'/done'},timings);
+  assert.equal(recovered.created,false);
+  assert.equal(recovered.order.id,droppedReply.id);
+  assert.equal(recovered.order.gatewayReference,droppedReply.ref);
+  assert.equal(timings.supabaseAttempts,2);
+  assert.equal(timings.supabaseFirstFailure,'supabase_network');
+  await store.maintain();
+  await finish();
+  assert.equal((await get(1,'pending/'+recovered.order.id)).status,'pending');
   const alert={source:'gmail',eventId:ns,occurredAt:now+1000,amountPaise:49900,paytmReceiptId:order.gatewayReference.toLowerCase()};
   assert.equal((await store.observe({...alert,amountPaise:300,eventId:ns+'bad'},now+2000)).result,'unmatched');
   failed=2;
@@ -99,6 +124,7 @@ test('real PostgREST, PostgreSQL and four local RTDB namespaces', {
   assert.equal((await store.outbox())[event].body.payment.id,order.id);
   assert.equal(await get(2,'success/'+order.id),null);
   failed=0;
+  assert.equal((await db.runProjectionWorker()).pending,false);
   await store.maintain();
   await finish();
   assert.equal((await get(2,'success/'+order.id)).status,'succeeded');
@@ -122,18 +148,37 @@ test('real PostgREST, PostgreSQL and four local RTDB namespaces', {
   // Optional isolated load run. All external transports are intercepted above.
   const count = Number(process.env.TEST_STORAGE_BURST || 0);
   if (!count) return;
-  assert.ok([700,1500].includes(count));
-  const sites = Array.from({length:5},(_,n)=>({...site,id:digest(ns+'-'+n).slice(0,32),name:'Demo'+n}));
-  await Promise.all(sites.map(s=>store.createSite(s)));
+  const concurrency = Number(process.env.TEST_STORAGE_CONCURRENCY || count);
+  assert.ok(Number.isSafeInteger(count) && count>0 && count<=1500);
+  assert.ok(Number.isSafeInteger(concurrency) && concurrency>0 && concurrency<=count);
+  const sites = Array.from({length:5},(_,n)=>{
+    const id=digest(ns+'-'+n).slice(0,32);
+    const credential='gw_site_'+id+'_'+'A'.repeat(43);
+    return {...site,id,credential,name:'Demo'+n,keyHash:digest(credential)};
+  });
+  await Promise.all(sites.map(({credential,...entry})=>store.createSite(entry)));
+  const app = gateway({ paymentStore: () => store, dbConfigured: () => true, readSettings: () => settings });
+  process.env.GATEWAY_V2_ENABLED='true';
   const start=performance.now();
-  const times=[];
-  const orders=await Promise.all(Array.from({length:count},async (_,i)=>{
-    const site=sites[i%5];
-    const result=await store.create({...input,siteId:site.id,key:ns+'-'+i,reference:'ticket-'+i});
-    assert.equal(result.order.siteId,site.id);
-    assert.ok(qrDataUrl('upi://pay?pa=demo%40paytm&am=499.00&cu=INR&tr='+result.order.gatewayReference).startsWith('data:image/png'));
-    times.push(performance.now()-start);
-    return result.order;
+  const times=[], orders=[];
+  let cursor=0;
+  await Promise.all(Array.from({length:concurrency},async ()=>{
+    while (cursor<count) {
+      const i=cursor++, site=sites[i%5];
+      const sentAt=performance.now();
+      let status;
+      const headers={};
+      const result=await app({method:'POST',query:{action:'create'},headers:{
+        authorization:'Bearer '+site.credential,'idempotency-key':ns+'-'+i
+      },body:{amount:'499.00',reference:'ticket-'+i}},{
+        setHeader(key,value){headers[key]=value;},status(code){status=code;return this;},json(value){return value;}
+      });
+      assert.equal(status,201,JSON.stringify(result));
+      assert.ok(headers['x-gateway-request-id']);
+      assert.match(result.qr,/^data:image\/png;base64,/);
+      times.push(performance.now()-sentAt);
+      orders.push({...result,siteId:site.id});
+    }
   }));
   assert.equal(new Set(orders.map(o=>o.gatewayReference)).size,count);
   assert.equal(new Set(orders.map(o=>o.id)).size,count);
@@ -147,7 +192,7 @@ test('real PostgREST, PostgreSQL and four local RTDB namespaces', {
     while(batches.length) {
       const group=batches.shift();
       const outcomes=await store.observeBatch(group.map(o=>({source:'gmail',eventId:o.id,
-        evidence:{...alert,eventId:o.id,paytmReceiptId:o.gatewayReference.toLowerCase()}})),now+2000);
+        evidence:{...alert,eventId:o.id,occurredAt:o.createdAt+1000,paytmReceiptId:o.gatewayReference.toLowerCase()}})),Date.now()+2000);
       outcomes.forEach((result,i)=>{
         assert.equal(result.result,'succeeded');
         assert.equal(result.orderId,group[i].id);
@@ -160,11 +205,14 @@ test('real PostgREST, PostgreSQL and four local RTDB namespaces', {
   const finished=await finish();
   assert.ok(finished.every(r=>r.deferred===0));
   const entries=await store.outbox();
+  const expectedSites=new Map(orders.map(order=>[order.id,order.siteId]));
   for(const id of ids) {
     const event=entries[id];
+    assert.equal(event.siteId,expectedSites.get(event.body.payment.id));
     assert.equal(event.siteId,event.body.siteId);
     assert.equal(event.body.payment.status,'succeeded');
   }
-  console.log({count,perSite:count/5,p95ms:Math.round(times[Math.ceil(count*.95)-1]),
-    maxMs:Math.round(times.at(-1)),confirmationMs:Math.round(confirmMs),outbox:ids.size});
+  times.sort((a,b)=>a-b);
+  console.log({count,concurrency,p95ms:Math.round(times[Math.ceil(count*.95)-1]),
+    maxMs:Math.round(times.at(-1)),elapsedMs:Math.round(begin-start),confirmationMs:Math.round(confirmMs),outbox:ids.size});
 });

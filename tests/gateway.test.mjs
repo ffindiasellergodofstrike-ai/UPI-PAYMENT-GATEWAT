@@ -6,7 +6,7 @@ import { androidAlert, gmailAlert } from '../server/alerts.mjs';
 import { pollGmail, requireGmailPush, watchGmail } from '../server/gmail.mjs';
 import { mac } from '../server/config.mjs';
 import { amountPaise, digest, paymentStore, reserve, view } from '../server/payments.mjs';
-import { retryEvents, sendEvent, scheduleRetry } from '../server/webhooks.mjs';
+import { queueVerifiedEvents, retryEvents, sendEvent, sendQueuedEvent, scheduleRetry } from '../server/webhooks.mjs';
 
 const config = {
   vpa: 'merchant@paytm', name: 'Website A', origin: 'https://gateway.example.test',
@@ -528,6 +528,38 @@ test('signed webhook is leased, retries keep same event ID and successful delive
   await retryEvents(store, config, now + 180_000);
   assert.equal(calls, 2);
   assert.equal((await store.outbox())[eventId].deliveredAt, now + 60_000);
+});
+
+test('a confirmed Gmail event is queued once per event ID and a failed delivery retries on the same job', async () => {
+  const store = paymentStore({ ...config, gmailAutoConfirm: true }, memoryDatabase());
+  const { order } = await store.create(orderInput('queue-webhook'));
+  const { eventId } = await store.observe({
+    source: 'gmail', eventId: 'queue-receipt', occurredAt: now + 1000,
+    paytmReceiptId: order.gatewayReference.toLowerCase(), amountPaise: order.payablePaise
+  }, now + 2000);
+  assert.ok(eventId);
+  const deliveries = [];
+  await queueVerifiedEvents([eventId], store, config, async (topic, message, options) => {
+    assert.equal(topic, 'payment-webhook-retries');
+    assert.deepEqual(message, { id: eventId });
+    assert.equal(options.idempotencyKey, eventId + '-0');
+    deliveries.push(message);
+  });
+  assert.equal(deliveries.length, 1);
+  const verifiedAt = now + 2000;
+  const fetcher = async (_url, { headers, body }) => {
+    assert.equal(headers['x-gateway-event-id'], eventId);
+    assert.equal(JSON.parse(body).payment.id, order.id);
+    deliveries.push(body);
+    return new Response(null, { status: deliveries.length === 2 ? 503 : 204 });
+  };
+  await assert.rejects(sendQueuedEvent(store, config, eventId, verifiedAt, fetcher), { retryAfter: 60 });
+  await assert.rejects(sendQueuedEvent(store, config, eventId, verifiedAt + 10_000, fetcher), { retryAfter: 50 });
+  assert.equal(deliveries.length, 2);
+  await sendQueuedEvent(store, config, eventId, verifiedAt + 60_000, fetcher);
+  await sendQueuedEvent(store, config, eventId, verifiedAt + 70_000, fetcher);
+  assert.equal(deliveries.length, 3);
+  assert.equal((await store.outbox())[eventId].deliveredAt, verifiedAt + 60_000);
 });
 
 test('ShopGarena signs success separately and retries only to the dedicated website endpoint', async t => {
