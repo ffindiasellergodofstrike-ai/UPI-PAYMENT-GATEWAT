@@ -1,5 +1,6 @@
 import { scheduleBackups } from '../server/backups.mjs';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import { gateway } from '../api/gateway.js';
 import { androidAlert, gmailAlert } from '../server/alerts.mjs';
@@ -7,6 +8,7 @@ import { pollGmail, requireGmailPush, watchGmail } from '../server/gmail.mjs';
 import { mac } from '../server/config.mjs';
 import { amountPaise, digest, paymentStore, reserve, view } from '../server/payments.mjs';
 import { queueVerifiedEvents, retryEvents, sendEvent, sendQueuedEvent, scheduleRetry } from '../server/webhooks.mjs';
+import { postSiteHook } from '../server/site-hooks.mjs';
 
 const config = {
   vpa: 'merchant@paytm', name: 'Website A', origin: 'https://gateway.example.test',
@@ -539,7 +541,7 @@ test('a confirmed Gmail event is queued once per event ID and a failed delivery 
   }, now + 2000);
   assert.ok(eventId);
   const deliveries = [];
-  await queueVerifiedEvents([eventId], store, config, async (topic, message, options) => {
+  await queueVerifiedEvents([eventId], async (topic, message, options) => {
     assert.equal(topic, 'payment-webhook-retries');
     assert.deepEqual(message, { id: eventId });
     assert.equal(options.idempotencyKey, eventId + '-0');
@@ -647,7 +649,10 @@ test('registered websites isolate credentials and verify Paytm Order IDs on shar
   assert.equal((await verify(a.json, two.apiKey)).status, 404);
   assert.equal((await verify(a.json, key)).status, 404);
   assert.equal((await request(handler, 'status', 'GET', { id: b.json.id, headers: headers(one.apiKey) })).status, 404);
-  assert.equal((await post('fail', { id: a.json.id, reference: a.json.reference }, headers(two.apiKey))).status, 404);
+  const statusByReference = (order, apiKey) => request(handler, 'status', 'GET', { id: order.gatewayReference, headers: headers(apiKey) });
+  assert.equal((await statusByReference(b.json, one.apiKey)).status, 404);
+  assert.equal((await statusByReference(b.json, two.apiKey)).json.id, b.json.id);
+  assert.equal((await post('fail', { id: a.json.gatewayReference, reference: a.json.reference }, headers(two.apiKey))).status, 404);
   const [id, token] = new URL(a.json.checkoutUrl).hash.slice(1).split('.');
   const checkout = (await post('checkout', { id, token }, {})).json;
   assert.equal(checkout.siteName, 'North Store');
@@ -675,6 +680,23 @@ test('registered websites isolate credentials and verify Paytm Order IDs on shar
   await post('dashboard-site-update', { id: one.site.id, operation: 'disable' });
   assert.equal((await verify(a.json, rotated.json.apiKey)).status, 401);
   assert.equal((await verify(b.json, two.apiKey)).json.verified, true);
+});
+
+test('an idempotent create retry restores Gmail recovery scheduling for the same live QR', async () => {
+  const scheduled = [];
+  const store = paymentStore(config, memoryDatabase());
+  const handler = gateway({ paymentStore: () => store, dbConfigured: () => true, readSettings: () => config,
+    async scheduleBackups(order) { scheduled.push(order.id); } });
+  const headers = { authorization: 'Bearer ' + key, 'idempotency-key': 'recover-mail-schedule' };
+  const create = () => request(handler, 'create', 'POST', { headers, body: { reference: 'recover-mail', amount: '5.00' } });
+  const first = await create();
+  const replay = await create();
+  assert.equal(first.status, 201);
+  assert.equal(replay.status, 200);
+  assert.deepEqual(scheduled, [first.json.id, first.json.id]);
+  await store.fail(first.json.id);
+  assert.equal((await create()).json.status, 'failed');
+  assert.equal(scheduled.length, 2);
 });
 
 test('dashboard configures isolated website hooks without per-site environment variables', async () => {
@@ -934,7 +956,7 @@ test('storefront can close an unpaid QR before replacing it', async () => {
   });
   const id = created.json.id;
   assert.equal((await request(handler, 'fail', 'POST', { body: { id } })).status, 401);
-  const closed = await request(handler, 'fail', 'POST', { headers, body: { id } });
+  const closed = await request(handler, 'fail', 'POST', { headers, body: { id: created.json.gatewayReference } });
   assert.equal(closed.status, 200);
   assert.equal(closed.json.status, 'failed');
   assert.equal(closed.json.qr, undefined);
@@ -1531,10 +1553,39 @@ test('a 200 HTML fallback is retried by ID, then a 204 stops delivery', async ()
   assert.deepEqual(data, { id: eventId });
   assert.equal(options.delaySeconds, 60);
   assert.equal((await store.outbox())[eventId].deliveredAt, undefined);
+  assert.equal((await store.outbox())[eventId].lastFailure, 'html_response');
   const ok = async () => new Response(null, { status: 204 });
   await sendEvent(store, config, data.id, now + 60_000, ok, enqueue);
   assert.equal((await store.outbox())[eventId].deliveredAt, now + 60_000);
+  assert.equal((await store.outbox())[eventId].lastFailure, undefined);
   assert.equal(jobs.length, 1);
+});
+
+test('registered storefront delivery gives HTTPS both verified public address families', async () => {
+  const expected = [{ address: '2001:4860:4860::8888', family: 6 }, { address: '8.8.8.8', family: 4 }];
+  const url = 'https://store.example.test/api/payment-webhook';
+  const result = await postSiteHook(url, { signal: AbortSignal.timeout(1000), body: '{}' }, {
+    async resolveHost(hostname, options) {
+      assert.equal(hostname, 'store.example.test');
+      assert.deepEqual(options, { all: true });
+      return [expected[0], { address: '10.0.0.8', family: 4 }, expected[1]];
+    },
+    connect(target, { autoSelectFamily, lookup }, respond) {
+      assert.equal(target, url);
+      assert.equal(autoSelectFamily, true);
+      const req = new EventEmitter();
+      req.end = () => lookup('store.example.test', { all: true }, (error, addresses) => {
+        if (error) return req.emit('error', error);
+        try {
+          assert.deepEqual(addresses, expected);
+          respond({ statusCode: 204, headers: {}, destroy() {} });
+        } catch (failure) { req.emit('error', failure); }
+      });
+      return req;
+    }
+  });
+  assert.equal(result.status, 204);
+  assert.equal(result.ok, true);
 });
 
 test('authenticated Gmail push is acknowledged only after queue acceptance', async () => {

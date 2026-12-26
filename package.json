@@ -11,6 +11,10 @@
     "build": "node --test && node scripts/check-storage.mjs",
     "test": "node --test"
   },
+  "overrides": {
+    "@vercel/queue": { "minimatch": "11.0.27" },
+    "html-to-text": { "htmlparser2": "12.0.0" }
+  },
   "dependencies": {
     "@vercel/functions": "^4.0.8",
     "@vercel/queue": "^0.12.1",

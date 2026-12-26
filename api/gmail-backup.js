@@ -12,6 +12,6 @@ export default queue.handleNodeCallback(async ({ kind, id }) => {
   if (process.env.GATEWAY_V2_ENABLED !== 'true' || process.env.GMAIL_AUTO_CONFIRM !== 'true') return;
   const config = settings();
   const store = paymentStore(config);
-  const report = await syncMailbox(store, ids => queueVerifiedEvents(ids, store, config));
+  const report = await syncMailbox(store, queueVerifiedEvents);
   if (distributed() && report) defer(heartbeat('gmail',report));
 });

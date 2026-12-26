@@ -24,17 +24,12 @@ export async function scheduleRetry(id, event, publish = send, now = Date.now())
   });
 }
 
-export async function queueVerifiedEvents(ids, store, settings, publish = send, deliver = sendEvent) {
-  await Promise.all(ids.map(async id => {
-    try {
-      await publish('payment-webhook-retries', { id }, { retentionSeconds: 86400, idempotencyKey: id + '-0' });
-    } catch {
-      // Confirmation and its event already committed. If publishing is down,
-      // try delivery immediately and keep the event available for maintenance.
-      try { await deliver(store, settings, id); }
-      catch { console.error('Webhook delivery deferred to maintenance'); }
-    }
-  }));
+export async function queueVerifiedEvents(ids, publish = send) {
+  // On publish failure the Gmail cursor must stay on this page. The next worker
+  // can find its confirmed receipts and re-enqueue their original outbox IDs.
+  await Promise.all(ids.map(id =>
+    publish('payment-webhook-retries', { id }, { retentionSeconds: 86400, idempotencyKey: id + '-0' })
+  ));
 }
 
 export async function sendEvent(store, settings, id, now = Date.now(), fetcher = fetch,
@@ -51,19 +46,28 @@ export async function sendEvent(store, settings, id, now = Date.now(), fetcher =
   const timestamp = String(Math.floor(now / 1000));
   const body = JSON.stringify(event.body);
   let delivered = false;
+  let failure = 'delivery_failed';
+  let signal;
   try {
     const scoped = event.destination === 'site';
     let url, signingKey;
-    if (event.body.siteId && scoped && event.body.siteId !== event.siteId) throw new Error('Site mismatch');
+    if (event.body.siteId && scoped && event.body.siteId !== event.siteId) {
+      failure = 'site_mismatch';
+      throw new Error('Site mismatch');
+    }
     if (scoped) {
       const site = await store.site(event.siteId);
-      if (!site?.active || site.id !== event.siteId || !site.hook?.enabled) throw new Error('Delivery paused');
+      if (!site?.active || site.id !== event.siteId || !site.hook?.enabled) {
+        failure = 'delivery_paused';
+        throw new Error('Delivery paused');
+      }
       url = hookUrl(site.origin);
       signingKey = openHook(site);
     } else {
       if (event.destination === 'shop' && event.body.siteId) {
         const site = await store.site(event.body.siteId);
         if (!site?.active || site.hook || !settings.shopWebhook?.origins.has(site.origin)) {
+          failure = 'delivery_paused';
           throw new Error('Legacy delivery paused');
         }
       }
@@ -72,8 +76,9 @@ export async function sendEvent(store, settings, id, now = Date.now(), fetcher =
       signingKey = secret(target.key);
     }
     const post = scoped && fetcher === fetch ? postSiteHook : fetcher;
+    signal = AbortSignal.timeout(12_000);
     const response = await post(url, {
-      method: 'POST', body, redirect: 'error', signal: AbortSignal.timeout(12_000),
+      method: 'POST', body, redirect: 'error', signal,
       headers: {
         'content-type': 'application/json', 'x-gateway-event-id': id, 'x-gateway-timestamp': timestamp,
         'x-gateway-signature': 'sha256=' + mac(signingKey, timestamp + '.' + body)
@@ -82,16 +87,24 @@ export async function sendEvent(store, settings, id, now = Date.now(), fetcher =
     // A storefront SPA may rewrite a missing API route to its HTML home page with HTTP 200.
     const contentType = response.headers?.get?.('content-type') ?? response.headers?.['content-type'] ?? '';
     delivered = response.ok && !/^text\/html\b/i.test(contentType);
+    if (response.ok && !delivered) failure = 'html_response';
+    else if (Number.isInteger(response.status) && !delivered) failure = 'http_' + response.status;
     void response.body?.cancel().catch(() => {});
   } catch {
+    if (signal?.aborted) failure = 'delivery_timeout';
     // The event is already persisted. The retry job can deliver it later.
   }
   const result = await store.event(id, current => {
     if (!current || current.leaseUntil !== event.leaseUntil) return;
     const next = { ...current, leaseUntil: 0 };
-    if (delivered) next.deliveredAt = now;
-    else if (current.attempts >= MAX_ATTEMPTS) next.failedAt = now;
-    else next.nextAt = now + Math.min(2 ** (current.attempts - 1) * 60_000, 3600_000);
+    if (delivered) {
+      next.deliveredAt = now;
+      delete next.lastFailure;
+    } else {
+      next.lastFailure = failure;
+      if (current.attempts >= MAX_ATTEMPTS) next.failedAt = now;
+      else next.nextAt = now + Math.min(2 ** (current.attempts - 1) * 60_000, 3600_000);
+    }
     return next;
   });
   if (schedule && result.changed && !delivered && !result.value.failedAt) {

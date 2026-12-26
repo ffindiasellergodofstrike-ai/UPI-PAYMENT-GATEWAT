@@ -146,6 +146,14 @@ export async function pollGmail(store, now = Date.now(), fetcher = fetch, onVeri
     if (listing.ids.length && store.knownAlerts) {
       known = await store.knownAlerts(listing.ids.map(id=>digest('gmail:'+id)));
     } else if (listing.ids.length) known ??= { ...await store.alerts() };
+    if (onVerified && store.pendingWebhookIds) {
+      const previous = listing.ids.map(id => known[digest('gmail:' + id)])
+        .filter(result => result?.result === 'succeeded' && result.eventId && (!target || result.orderId === target.id));
+      if (previous.length) {
+        const pending = await store.pendingWebhookIds([...new Set(previous.map(result => result.eventId))], now);
+        if (pending.length) await onVerified(pending);
+      }
+    }
     const ids = listing.ids.filter(id => /^[\w-]+$/.test(id) && !known[digest('gmail:' + id)]);
     for (let i = 0; i < ids.length; i += 8) {
       if (Date.now() >= deadline) return result(true);

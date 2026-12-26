@@ -23,4 +23,5 @@ if (process.env.VERCEL_ENV === 'production') {
     if (!order || order.id!==id || order.gatewayReference!==reference) throw Error('Order lookup mismatch');
     console.log('Gateway indexed lookup verified');
   }
+  await import('./check-webhooks.mjs');
 }

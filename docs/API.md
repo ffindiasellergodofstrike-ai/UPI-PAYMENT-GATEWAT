@@ -6,8 +6,8 @@ Gateway origin `https://upi-payment-gatewat-lac.vercel.app`. Routes and examples
 
 1. In the gateway dashboard open **Websites** and add a name and HTTPS origin for each storefront. Copy each website key into that storefront's backend configuration. Rotate a key or disable a website from the same screen.
 2. On the storefront server, validate the cart and create an order with the website key. Store the gateway ID, `gatewayReference`, storefront reference and exact `payableAmount`. Each website has its own credential and idempotency scope. All sites pay the configured gateway UPI account.
-3. For gateway-hosted checkout, redirect to `checkoutUrl`. You can pass `returnUrl` on your registered origin. After payment the link back includes `gateway_order_id`. Use that value as a lookup reference and verify the result on the storefront backend.
-4. For merchant-hosted checkout, render the supplied `qr`, `upiUri`, exact `payableAmount` and expiry on your own page. Poll the gateway from the storefront server and return only the relevant state to the customer. Never put the website key in browser code. Verify the order ID, storefront reference, exact amount and currency before fulfilling once.
+3. For gateway-hosted checkout, redirect the customer to `checkoutUrl` in the top-level browser page. You can pass `returnUrl` on your registered origin. After payment the link back includes `gateway_order_id`. Pass that value as `id` when verifying the result on the storefront backend.
+4. For merchant-hosted checkout, render the supplied `qr`, `upiUri`, exact `payableAmount` and expiry on your own page. Use signed webhooks for updates and read status from the storefront server as a fallback. Return only the relevant state to the customer. Keep the website key on the server. Verify the order ID, storefront reference, exact amount and currency before fulfilling once.
 
 Send the website key as `Authorization: Bearer <key>`. The legacy `GATEWAY_API_KEY` remains available to existing integrations and has no access to registered websites' orders. Registered websites can enable signed webhooks, poll status or use `verify`. ShopGarena can also receive a dedicated signed webhook for its checkout references. All JSON endpoints use `Content-Type: application/json` for bodies. The gateway rejects payloads above its 16,384-character JSON limit.
 
@@ -83,7 +83,7 @@ Multiple orders can share the same amount. Auto-confirmation requires a matching
 
 ## Read payment status
 
-`GET /api/gateway?action=status&id=<gateway-order-id>`
+`GET /api/gateway?action=status&id=<UUID-or-GWP-reference>`
 
 ```bash
 curl -G 'https://upi-payment-gatewat-lac.vercel.app/api/gateway' \
@@ -92,7 +92,7 @@ curl -G 'https://upi-payment-gatewat-lac.vercel.app/api/gateway' \
   --data-urlencode 'id=8bff2711-1c81-4fcb-9e46-e21f1f56aa10'
 ```
 
-Returns the payment fields from create, plus `customer`, excluding `qr`, `upiUri` and `checkoutUrl`. Older orders without customer data return `customer: null`. `succeededAt` records when the gateway first marked the order successful. Older successful orders without that timestamp return `null`.
+Send the order UUID or its displayed GWP reference. Registered storefronts and ShopGarena can add `qr=1` to include `checkoutUrl` and the QR and UPI URI while the order is still payable. A standard status read returns the payment fields and `customer` for registered and direct merchant orders. Older orders without customer data return `customer: null`. `succeededAt` records when the gateway first marked the order successful. Older successful orders without that timestamp return `null`.
 
 | Status | Meaning |
 |---|---|
@@ -114,11 +114,11 @@ curl 'https://upi-payment-gatewat-lac.vercel.app/api/gateway?action=verify' \
   -d '{"id":"8bff2711-1c81-4fcb-9e46-e21f1f56aa10","reference":"A-1234","payableAmount":"550.00","currency":"INR"}'
 ```
 
-Returns public payment fields and `verified`, which is true only for `succeeded`. An unknown order or an order owned by another integration returns `404`. A mismatched reference or payable amount returns `409`. Poll every five seconds while the customer is paying. Continue checking expired orders when the customer already paid and confirmation is outstanding. Keep the bearer key on your server and fulfil once per gateway order ID.
+Returns public payment fields and `verified`, which is true only for `succeeded`. An unknown order or an order owned by another integration returns `404`. A mismatched reference or payable amount returns `409`. Use the signed webhook to trigger verification and a status check when delivery is delayed. Continue reconciliation for expired orders if the customer already paid. Keep the bearer key on your server and fulfil once per gateway order ID.
 
 ## Close an unpaid QR
 
-`POST /api/gateway?action=fail` closes one active pending QR before a storefront starts a replacement order. Use the same bearer credential as create and status and send `{"id":"<gateway-order-id>","reference":"<merchant-reference>"}` for a storefront order. Check the current status first. The original order can still settle if a verified receipt identifies that QR and shows a payment entirely before cancellation. Receipts after cancellation or with a time range spanning cancellation cannot confirm a replacement by amount alone. The endpoint refuses confirmed orders and historical orders awaiting verification.
+`POST /api/gateway?action=fail` closes one active pending QR before a storefront starts a replacement order. Use the same bearer credential as create and status and send `{"id":"<UUID-or-GWP-reference>","reference":"<merchant-reference>"}` for a storefront order. Check the current status first. The original order can still settle if a verified receipt identifies that QR and shows a payment entirely before cancellation. Receipts after cancellation or with a time range spanning cancellation cannot confirm a replacement by amount alone. The endpoint refuses confirmed orders and historical orders awaiting verification.
 
 Closing removes the QR from gateway checkout responses. A customer must not be instructed to pay a closed QR, including any saved image, because a transfer to it can require manual investigation.
 
@@ -164,7 +164,7 @@ export function verifyGatewayWebhook({ rawBody, timestamp, signature, eventId, s
 }
 ```
 
-Pass the untouched request body as a Buffer. Validate the event type and find the order in your database. Save the signed event ID and order update in one local database transaction before returning HTTP 2xx. Retries reuse the event ID. Non-2xx responses are retried by the gateway maintenance route, up to 12 attempts.
+Pass the untouched request body as a Buffer. Validate the event type and find the order in your database. Save the signed event ID and order update in one local database transaction before returning HTTP 2xx. Retries reuse the event ID. Vercel Queues retries failed deliveries and maintenance recovers due outbox records, up to 12 attempts. An HTML fallback page counts as a failed delivery even when it returns 200.
 
 ## Merchant-only and operations routes
 
@@ -202,11 +202,11 @@ Common errors return JSON containing `error`.
 | 502 | One of the maintenance tasks failed |
 | 503 | Gateway is disabled, setup is incomplete, or the gateway or payment database is temporarily unavailable. For a transient failure, retry with the same idempotency key. |
 
-## Firebase data
+## Gateway storage
 
-The server stores one private record per order under `upigateway/checkoutV2/orders/<order-id>`. The record includes `reference`, `requestedPaise`, `payablePaise`, optional `customer: { name, mobile, email }`, payment timestamps, `source` and `status`. Create stores `pending`. Confirmation changes the same record to `succeeded`, retaining its customer data. There is no extra draft record. The app derives `expired` from the saved expiry of an unpaid order.
+The Production server stores the authoritative order in Supabase. The record includes `reference`, `requestedPaise`, `payablePaise`, optional `customer: { name, mobile, email }`, payment timestamps, `source` and `status`. Create stores `pending`. Confirmation changes the same record to `succeeded`, retaining its customer data. The app derives `expired` from the saved expiry of an unpaid order.
 
-The repository's `database.rules.json` includes a `status` index for administrative queries. For example, the Admin SDK can use `ref.orderByChild("status").equalTo("pending")` or `equalTo("succeeded")` on the order collection. Integrate that index into your Firebase project's existing rules if you want these queries to be indexed. Database rules deny direct browser access. Customer information is included only in authenticated merchant responses and excluded from the QR, public checkout and webhook body.
+Firebase copies are private background projections. Use the authenticated API for current merchant status. Customer information is available in authenticated merchant responses and excluded from the QR, public checkout and webhook body.
 
 Successful orders and historical orders with unresolved verification evidence remain in the database. Scheduled cleanup removes unpaid expired and failed orders after their seven-day retention window.
 

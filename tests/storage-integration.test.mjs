@@ -119,6 +119,7 @@ test('real PostgREST, PostgreSQL and four local RTDB namespaces', {
   const confirmed=await Promise.all([store.observe(alert,now+2000),store.observe(alert,now+2000)]);
   const event=confirmed[0].eventId;
   assert.ok(event && event===confirmed[1].eventId);
+  assert.deepEqual(await store.pendingWebhookIds([event],now+2000),[event]);
   await finish();
   assert.equal((await store.getByGatewayReference(order.gatewayReference)).status,'succeeded');
   assert.equal((await store.outbox())[event].body.payment.id,order.id);
@@ -138,6 +139,7 @@ test('real PostgREST, PostgreSQL and four local RTDB namespaces', {
   await finish();
   assert.equal(deliveries,1);
   assert.ok((await get(3,'delivery/'+event)).deliveredAt);
+  assert.deepEqual(await store.pendingWebhookIds([event],now+4000),[]);
   assert.ok(!(await store.dueEvents(now+4000))[event]);
   await assert.rejects(store.fail(order.id),{status:409});
   const other=await store.create({...input,key:randomUUID()});
