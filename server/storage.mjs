@@ -15,7 +15,7 @@ function unavailable(reason = 'storage_unavailable', details = {}) {
   return Object.assign(new Error('Payment storage unavailable. Retry with the same order key.'), {status:503, reason, ...details});
 }
 
-export async function rpc(op, args = {}, timeoutMs = 8000, qa = false) {
+export async function rpc(op, args = {}, timeoutMs = 8000) {
   let url;
   try { url = new URL(process.env.SUPABASE_URL); }
   catch { throw unavailable('supabase_config'); }
@@ -28,7 +28,7 @@ export async function rpc(op, args = {}, timeoutMs = 8000, qa = false) {
   const signal = AbortSignal.timeout(timeoutMs);
   let res;
   try {
-    res = await fetch(url.origin + '/rest/v1/rpc/' + (qa ? (op==='reserveBatch'?'qa26_reserve_batch':'qa26_reserve') : op==='reserveBatch' ? 'upi_gateway_reserve_batch' : reserve ? 'upi_gateway_reserve' : 'upi_gateway'), {
+    res = await fetch(url.origin + '/rest/v1/rpc/' + (op==='reserveBatch' ? 'upi_gateway_reserve_batch' : reserve ? 'upi_gateway_reserve' : 'upi_gateway'), {
       method:'POST', headers, body:JSON.stringify(reserve ? {args} : {op,args}), redirect:'error', signal
     });
   } catch {
@@ -248,7 +248,6 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
         : result?.error === 'site_changed' ? 'site_changed' : 'reservation_unavailable';
       throw unavailable(reason, { retryAfter: 1 });
     }
-    if (call===testCall) return {order:result.order,created:result.created};
     if (result.created) projectChanges([['orders', result.order.id, result.revision, result.order]]);
     else if (process.env.VERCEL === '1') background(scheduleProjections());
     return { order: result.order, created: result.created };
@@ -339,5 +338,3 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
     }
   };
 }
-
-export const testCall=(op,input,timeout)=>rpc(op,input,timeout,true);
