@@ -215,3 +215,9 @@ Successful orders and historical orders with unresolved verification evidence re
 Set a separate server-only `GARENA_SHOP_API_KEY` of at least 32 characters on the gateway and the shop. This optional credential uses the same create, status and fail endpoints, with an independent idempotency namespace. The two API keys cannot access each other's orders. The merchant dashboard remains shared. Both stores reserve amounts against the same receiving account.
 
 The shop can read its signed webhook confirmation or poll authenticated status, adding `qr=1` when the customer reloads an active checkout. Include the original order reference with the ID when closing an unpaid QR. ShopGarena events use its dedicated webhook when configured.
+
+For a Node storefront, import createOrderClient from scripts/create-order-client.mjs once per server process.
+Pass the trusted HTTPS gateway origin and private siteKey. Call the returned function with
+the persisted checkout key and order body. It returns a Fetch Response. The helper limits
+concurrent creates to 24 and replays transient failures at most twice within 45 seconds.
+For a lost response, reuse the same key and unchanged order. Respect Retry-After on a final error.

@@ -163,8 +163,8 @@ export function reservationQueue(call) {
     pending=[];
     try {
       const inputs=group.map(job=>job.input);
-      const results=group.length===1 ? [await call('reserve',inputs[0],4500)]
-        : await call('reserveBatch',inputs,4500);
+      const results=group.length===1 ? [await call('reserve',inputs[0],8000)]
+        : await call('reserveBatch',inputs,8000);
       if (!Array.isArray(results) || results.length!==group.length) throw unavailable('supabase_response');
       group.forEach((job,i)=>job.resolve(results[i]));
     } catch(error) {
@@ -239,7 +239,7 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
         if (error.httpStatus) timings.supabaseFirstStatus = error.httpStatus;
       }
       await pause(180 + Math.random() * 420);
-      result = await call('reserve', input, Math.max(1000, 8500 - Math.ceil(performance.now() - started)));
+      result = await call('reserve', input, Math.max(1000, 12500 - Math.ceil(performance.now() - started)));
     }
     if (!result?.order) {
       const [status, message] = reservationErrors.get(result?.error) ?? [];

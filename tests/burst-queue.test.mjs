@@ -22,3 +22,18 @@ test('rate limit and explicit backoff never trigger an immediate retry',async()=
     assert.equal(calls,1);
   }
 });
+
+import { createOrderClient } from '../scripts/create-order-client.mjs';
+
+test('storefront queue retries a dropped gateway response without changing identity or retrying a conflict',async()=>{
+  const calls=[];
+  const create=createOrderClient({origin:'https://example.test',siteKey:'test',concurrency:1,
+    fetcher:async(_,req)=>{
+      calls.push([req.headers['idempotency-key'],req.body]);
+      return new Response('',{status:[502,201,409][calls.length-1]});
+    }});
+  const responses=await Promise.all([create('a',{amount:'10'}),create('b',{amount:'20'})]);
+  assert.deepEqual(responses.map(r=>r.status),[201,409]);
+  assert.deepEqual(calls[0],calls[1]);
+  assert.equal(calls[2][0],'b');
+});
