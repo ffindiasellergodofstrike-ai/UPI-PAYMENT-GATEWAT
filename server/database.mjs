@@ -72,8 +72,27 @@ async function request(path, { method = 'GET', data, etag, query, readTag = fals
   return { value: await response.json(), etag: tag };
 }
 
+// Share concurrent reads of the same website only while the network request
+// is in flight. No credential or enabled-state cache survives the response.
+const siteReads = new Map();
 export async function get(path, query) {
+  if (!query && /^checkoutV2\/sites\/[a-f0-9]{32}$/.test(path)) {
+    if (!siteReads.has(path)) {
+      siteReads.set(path, request(path).then(r => r.value).finally(() => siteReads.delete(path)));
+    }
+    return siteReads.get(path);
+  }
   return (await request(path, { query })).value;
+}
+
+// Firebase REST null_etag creates a single absent child atomically. Never
+// retry a write without the precondition, even after a lost response.
+export async function insert(path, data) {
+  const r = await request(path, { method: 'PUT', data, etag: 'null_etag' });
+  if (!r.conflict) return { changed: true, value: data };
+  const value = r.value ?? await get(path);
+  if (value == null) throw Object.assign(Error('Reservation changed. Retry with the same key.'), { status: 503 });
+  return { changed: false, value };
 }
 
 export function transaction(path, mutate, { immutable = false } = {}) {

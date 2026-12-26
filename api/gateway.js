@@ -3,7 +3,7 @@ import { scheduleBackups, runBackup } from '../server/backups.mjs';
 import { dueStage } from '../server/backup-time.mjs';
 import { openHook, sealHook } from '../server/site-hooks.mjs';
 import { randomBytes } from 'node:crypto';
-import QRCode from 'qrcode';
+import { qrDataUrl } from '../server/qr.mjs';
 import { androidAlert } from '../server/alerts.mjs';
 import { fixedEqual, mac, requireBearer, secret, settings as readSettings, verificationModes } from '../server/config.mjs';
 import { closeSession, openSession, observerLog, orderList, requireSameOrigin, requireSession } from '../server/dashboard.mjs';
@@ -75,7 +75,7 @@ async function paymentInstructions(order, settings) {
     tn: 'Order ' + (order.gatewayReference ?? order.id), ...(order.gatewayReference && { tr: order.gatewayReference })
   });
   const upiUri = 'upi://pay?' + args.toString().replaceAll('+', '%20');
-  return { ...result, upiUri, qr: await QRCode.toDataURL(upiUri, { width: 320, margin: 2 }) };
+  return { ...result, upiUri, qr: qrDataUrl(upiUri) };
 }
 
 function readAndroid(req, data, now) {
