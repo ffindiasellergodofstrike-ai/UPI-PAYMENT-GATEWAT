@@ -73,3 +73,12 @@ Firebase 1 holds pending and failed copies, Firebase 2 receives successful order
 2. In a trusted server environment with all server secrets loaded, run `node scripts/migrate-ledger.mjs --writers-stopped`. It copies and verifies the original data and checks for source changes. It leaves the original untouched and writes a readiness marker only after verification. Resolve conflicts before switching.
 3. Set `GATEWAY_STORAGE_MODE=supabase`, redeploy, verify a known order and reconcile held receipts before reopening checkout. Run maintenance until copies have caught up. After the first new write, rollback requires reconciling both ledgers while writes are stopped.
 4. For isolated integration tests use a disposable PostgREST instance with the schema applied and a local test role on 127.0.0.1:3180 and a local Firebase emulator on 127.0.0.1:9009. Run `TEST_LOCAL_STORAGE=1 TEST_LOCAL_RTDB=1 npm test`. Add `TEST_STORAGE_BURST=900 TEST_STORAGE_CONCURRENCY=48` to drive the actual create handler for five stores with bounded concurrency and confirm those orders with parsed Gmail evidence. Use up to 1,500 test orders. Never point these tests at production.
+
+### Concurrent checkout
+
+Apply the service-only reserve_batch migration after atomic_checkout_reservation.
+Up to 16 creates on the same instance share one RPC over a 6 ms window.
+The single-order RPC remains available for small volumes and a bounded retry.
+The local queue allows 48 active reservations and at most 1,600 waiting for 11 seconds.
+It is not a global capacity guarantee. Keep the same Idempotency-Key and body
+when retrying a lost response or a transient 502/503. Respect Retry-After.

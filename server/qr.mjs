@@ -13,7 +13,11 @@ function chunk(type, data) {
 // The encoder still selects the QR version, mask and error correction.
 // A black/white PNG uses 1 bit per pixel instead of 32-bit RGBA. Copy
 // identical scanlines rather than allocating a separate PNG stream per job.
+const recent = new Map();
+
 export function qrDataUrl(uri) {
+  const hit = recent.get(uri);
+  if (hit) return hit;
   const { size, data } = QRCode.create(uri).modules;
   const width = 320;
   const scale = Math.floor(width / (size + 8)); // At least four quiet modules per side.
@@ -36,8 +40,11 @@ export function qrDataUrl(uri) {
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(width, 4);
   header[8] = 1;
-  return 'data:image/png;base64,' + Buffer.concat([
+  const png = 'data:image/png;base64,' + Buffer.concat([
     Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header),
     chunk('IDAT', deflateSync(pixels, { level: 1 })), chunk('IEND', Buffer.alloc(0))
   ]).toString('base64');
+  if (recent.size >= 256) recent.delete(recent.keys().next().value);
+  recent.set(uri, png);
+  return png;
 }

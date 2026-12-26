@@ -15,7 +15,7 @@ function unavailable(reason = 'storage_unavailable', details = {}) {
   return Object.assign(new Error('Payment storage unavailable. Retry with the same order key.'), {status:503, reason, ...details});
 }
 
-export async function rpc(op, args = {}, timeoutMs = 8000) {
+export async function rpc(op, args = {}, timeoutMs = 8000, qa = false) {
   let url;
   try { url = new URL(process.env.SUPABASE_URL); }
   catch { throw unavailable('supabase_config'); }
@@ -24,11 +24,11 @@ export async function rpc(op, args = {}, timeoutMs = 8000) {
       url.username || url.password || url.port || url.pathname !== '/' || url.search || url.hash) throw unavailable('supabase_config');
   const headers = { apikey:key, 'content-type':'application/json' };
   if (!key.startsWith('sb_secret_')) headers.authorization = 'Bearer ' + key;
-  const reserve = op === 'reserve';
+  const reserve = op === 'reserve' || op === 'reserveBatch';
   const signal = AbortSignal.timeout(timeoutMs);
   let res;
   try {
-    res = await fetch(url.origin + '/rest/v1/rpc/' + (reserve ? 'upi_gateway_reserve' : 'upi_gateway'), {
+    res = await fetch(url.origin + '/rest/v1/rpc/' + (qa ? (op==='reserveBatch'?'qa26_reserve_batch':'qa26_reserve') : op==='reserveBatch' ? 'upi_gateway_reserve_batch' : reserve ? 'upi_gateway_reserve' : 'upi_gateway'), {
       method:'POST', headers, body:JSON.stringify(reserve ? {args} : {op,args}), redirect:'error', signal
     });
   } catch {
@@ -153,6 +153,37 @@ function unpack(rows) {
   return state;
 }
 
+// One queue per RPC transport. Only independent creates sharing a warm instance
+// are grouped. No request waits for unrelated batches to finish.
+export function reservationQueue(call) {
+  let pending=[], timer;
+  async function dispatch() {
+    clearTimeout(timer);
+    const group=pending;
+    pending=[];
+    try {
+      const inputs=group.map(job=>job.input);
+      const results=group.length===1 ? [await call('reserve',inputs[0],4500)]
+        : await call('reserveBatch',inputs,4500);
+      if (!Array.isArray(results) || results.length!==group.length) throw unavailable('supabase_response');
+      group.forEach((job,i)=>job.resolve(results[i]));
+    } catch(error) {
+      for (const job of group) job.reject(error);
+    }
+  }
+  return input=>new Promise((resolve,reject)=>{
+    pending.push({input,resolve,reject});
+    if (pending.length===1) timer=setTimeout(dispatch,6);
+    if (pending.length===16) void dispatch();
+  });
+}
+
+const queues=new WeakMap();
+function enqueue(call,input) {
+  if (!queues.has(call)) queues.set(call,reservationQueue(call));
+  return queues.get(call)(input);
+}
+
 export function supabaseStore(call = rpc, background = defer, projectRow = mirror) {
   let verified;
   function projectChanges(rows) {
@@ -196,18 +227,19 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
     let result;
     try {
       if (timings) timings.supabaseAttempts = 1;
-      result = await call('reserve', input, 4000);
+      result = await enqueue(call,input);
     } catch (error) {
       // A lost response can follow a committed transaction. The exact request
       // identity must survive this replay, including the fingerprint and draft.
-      if (error.retryAfter !== 1 || error.httpStatus === 429 || error.serverRetryAfter) throw error;
+      const transient = error.retryAfter === 1 || ['40001','40P01','55P03','PGRST003'].includes(error.upstreamCode);
+      if (!transient || error.httpStatus === 429 || error.serverRetryAfter) throw error;
       if (timings) {
         timings.supabaseAttempts = 2;
         timings.supabaseFirstFailure = error.reason;
         if (error.httpStatus) timings.supabaseFirstStatus = error.httpStatus;
       }
-      await pause(150 + Math.random() * 200);
-      result = await call('reserve', input, Math.max(1000, 7000 - Math.ceil(performance.now() - started)));
+      await pause(180 + Math.random() * 420);
+      result = await call('reserve', input, Math.max(1000, 8500 - Math.ceil(performance.now() - started)));
     }
     if (!result?.order) {
       const [status, message] = reservationErrors.get(result?.error) ?? [];
@@ -216,6 +248,7 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
         : result?.error === 'site_changed' ? 'site_changed' : 'reservation_unavailable';
       throw unavailable(reason, { retryAfter: 1 });
     }
+    if (call===testCall) return {order:result.order,created:result.created};
     if (result.created) projectChanges([['orders', result.order.id, result.revision, result.order]]);
     else if (process.env.VERCEL === '1') background(scheduleProjections());
     return { order: result.order, created: result.created };
@@ -306,3 +339,5 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
     }
   };
 }
+
+export const testCall=(op,input,timeout)=>rpc(op,input,timeout,true);

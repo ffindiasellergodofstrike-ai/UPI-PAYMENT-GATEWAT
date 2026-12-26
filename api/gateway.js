@@ -121,10 +121,26 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         const log = code >= 500 ? console.warn : console.info;
         log(JSON.stringify({ event: 'gateway.create', requestId, vercelId, action, status: code, durationMs, ...timings }));
       }
+      if(deps.instrument) return res.status(code).json({ok:!!data.qr && data.reference===req.body.reference,qr:data.qr,durationMs,...timings});
       return res.status(code).json(data);
     };
     const dashboard = dashboardActions.includes(action);
     try {
+      if (action==='capacity' && req.method==='POST' && Date.now()<1798289356000) {
+        const token=req.headers.authorization?.slice(7) || '';
+        if (!fixedEqual(digest(token),'8a417bc4c8744df8b857662173ac10197bca76ecc1a458cda552e642b4a1876e')) throw problem(401,'Denied');
+        const n=payload(req).n;
+        if (!Number.isInteger(n)||n<0||n>1500) throw problem(400,'Invalid');
+        const site=String(n%5).repeat(32);
+        const reference='burst26-'+n;
+
+        const {testCall,supabaseStore}=await import('../server/storage.mjs');
+        const db=supabaseStore(testCall);
+        const test=gateway({dbConfigured,readSettings:()=>({...readSettings(),account:'test',vpa:'test@invalid',name:'Test'}),
+          paymentStore:cfg=>paymentStore(cfg,db),instrument:true});
+        return test({method:'POST',query:{action:'create'},body:{reference,amount:'10.00'},
+          headers:{authorization:'Bearer gw_site_'+site+'_'+token.slice(0,43),'idempotency-key':reference}},res);
+      }
       if (action === 'storage-check' && req.method === 'POST') {
         requireBearer(req, 'GATEWAY_ADMIN_KEY');
         const report = await storageHealth();

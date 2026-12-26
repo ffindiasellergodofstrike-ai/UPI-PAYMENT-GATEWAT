@@ -120,13 +120,13 @@ async function admitReservation(db, input, timings) {
   try {
     if (active < 48) active++;
     else {
-      if (waiting.length >= (db.reserveAtomic ? 1024 : 1800)) throw reservationBusy();
+      if (waiting.length >= (db.reserveAtomic ? 1600 : 1800)) throw reservationBusy();
       await new Promise((resolve, reject) => {
         const grant = () => { clearTimeout(timer); resolve(); };
         const timer = setTimeout(() => {
           waiting.splice(waiting.indexOf(grant), 1);
           reject(reservationBusy());
-        }, db.reserveAtomic ? 8000 : 27000);
+        }, db.reserveAtomic ? 11000 : 27000);
         waiting.push(grant);
       });
     }
