@@ -43,7 +43,7 @@ Order status is `pending`, `expired`, `succeeded` or `failed`. Signed Android al
 
 ### Webhook
 
-The gateway saves the `payment.succeeded` webhook in Firebase in the same transaction as the status change. Android, Gmail and merchant confirmations attempt delivery immediately. Maintenance recovers missed email pushes and retries webhook delivery. The body contains `id`, `type`, `createdAt` and `payment`. Signatures are `sha256=<hex HMAC-SHA256>` over `<x-gateway-timestamp>.<raw request body>` using `MERCHANT_WEBHOOK_SECRET`.
+The gateway saves the `payment.succeeded` webhook in Firebase in the same transaction as the status change. Android, Gmail and merchant confirmations attempt delivery immediately. On Vercel a failed delivery queues its event ID on `payment-webhook-retries` with exponential backoff. Maintenance recovers missed email pushes and retries retained events. HTML fallback responses do not count as acknowledgements. The body contains `id`, `type`, `createdAt` and `payment`. New registered-store events also include the signed `siteId`. Signatures are `sha256=<hex HMAC-SHA256>` over `<x-gateway-timestamp>.<raw request body>` using `MERCHANT_WEBHOOK_SECRET`.
 
 On A, verify the signature against the raw body in constant time, reject stale timestamps and deduplicate by the signed event ID. The same event ID is reused on retry. Acknowledge with a 2xx after accepting it durably. After 12 failed attempts the delivery stays in Firebase for review.
 

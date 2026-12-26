@@ -47,11 +47,12 @@ export async function postSiteHook(url, options) {
   const target = addresses.find(({ address }) => ipaddr.parse(address).range() === 'unicast');
   if (!target) throw new Error('No public destination');
   return new Promise((resolve, reject) => {
+    options.signal.throwIfAborted();
     const req = request(url, {
       ...options, agent: false, family: target.family,
       lookup: (_host, _options, cb) => cb(null, target.address, target.family)
     }, response => {
-      resolve({ ok: response.statusCode >= 200 && response.statusCode < 300 });
+      resolve({ ok: response.statusCode >= 200 && response.statusCode < 300, headers: response.headers });
       response.destroy();
     });
     req.on('error', reject);

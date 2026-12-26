@@ -6,7 +6,7 @@ import { androidAlert, gmailAlert } from '../server/alerts.mjs';
 import { pollGmail, requireGmailPush, watchGmail } from '../server/gmail.mjs';
 import { mac } from '../server/config.mjs';
 import { amountPaise, digest, paymentStore, reserve, view } from '../server/payments.mjs';
-import { retryEvents, sendEvent } from '../server/webhooks.mjs';
+import { retryEvents, sendEvent, scheduleRetry } from '../server/webhooks.mjs';
 
 const config = {
   vpa: 'merchant@paytm', name: 'Website A', origin: 'https://gateway.example.test',
@@ -687,6 +687,7 @@ test('dashboard configures isolated website hooks without per-site environment v
   await retryEvents(store, settings, now + 60000, deliver);
   assert.deepEqual(received.map(item => item.url), [sites[0].webhookUrl, sites[1].webhookUrl, sites[0].webhookUrl]);
   for (const [index, { opts }] of received.entries()) {
+    assert.equal(JSON.parse(opts.body).siteId, sites[index % 2].id);
     const time = opts.headers['x-gateway-timestamp'];
     assert.equal(opts.headers['x-gateway-signature'], 'sha256=' + mac(keys[index % 2], time + '.' + opts.body));
     assert.equal(opts.redirect, 'error');
@@ -1467,4 +1468,24 @@ test('five stores auto-confirm equal amounts, isolate signed retries and never r
   assert.ok(deliveries.every(x => x.valid));
   assert.ok(deliveries.slice(80).every(x => x.owner === 0));
   assert.ok(Object.values(await store.outbox()).every(x => x.deliveredAt));
+});
+
+test('a 200 HTML fallback is retried by ID, then a 204 stops delivery', async () => {
+  const store = paymentStore({ ...config, autoConfirm: true }, memoryDatabase());
+  const { order } = await store.create(orderInput('delivery'));
+  const { eventId } = await store.observe(paidAlert(order), now);
+  const jobs = [];
+  const enqueue = (id, event) => scheduleRetry(id, event, async (...args) => jobs.push(args), now);
+  const html = async () => new Response('<html>', { headers: { 'content-type': 'text/html; charset=utf-8' } });
+  await sendEvent(store, config, eventId, now, html, enqueue);
+  assert.equal(jobs.length, 1);
+  const [topic, data, options] = jobs[0];
+  assert.equal(topic, 'payment-webhook-retries');
+  assert.deepEqual(data, { id: eventId });
+  assert.equal(options.delaySeconds, 60);
+  assert.equal((await store.outbox())[eventId].deliveredAt, undefined);
+  const ok = async () => new Response(null, { status: 204 });
+  await sendEvent(store, config, data.id, now + 60_000, ok, enqueue);
+  assert.equal((await store.outbox())[eventId].deliveredAt, now + 60_000);
+  assert.equal(jobs.length, 1);
 });
