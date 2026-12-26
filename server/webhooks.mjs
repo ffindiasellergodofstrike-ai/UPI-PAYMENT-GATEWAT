@@ -1,3 +1,4 @@
+import { send } from '@vercel/queue';
 import { hookUrl, openHook, postSiteHook } from './site-hooks.mjs';
 import { mac, secret } from './config.mjs';
 
@@ -14,7 +15,17 @@ function routable(event, settings) {
   return event.destination === 'site' ? Boolean(event.siteId) : Boolean(destination(event, settings).url);
 }
 
-export async function sendEvent(store, settings, id, now = Date.now(), fetcher = fetch) {
+// Only the event ID leaves the durable outbox. Resolve the site and current key at delivery.
+export async function scheduleRetry(id, event, publish = send, now = Date.now()) {
+  if (!event || event.deliveredAt || event.failedAt) return;
+  const delaySeconds = Math.max(1, Math.ceil((event.nextAt - now) / 1000));
+  await publish('payment-webhook-retries', { id }, {
+    delaySeconds, retentionSeconds: delaySeconds + 3600, idempotencyKey: id + '-' + event.attempts
+  });
+}
+
+export async function sendEvent(store, settings, id, now = Date.now(), fetcher = fetch,
+  schedule = fetcher === fetch && process.env.VERCEL === '1' ? scheduleRetry : null) {
   if (!id) return;
   const claim = await store.event(id, event => {
     if (!event || !routable(event, settings) || event.deliveredAt || event.failedAt ||
@@ -30,30 +41,39 @@ export async function sendEvent(store, settings, id, now = Date.now(), fetcher =
   try {
     const scoped = event.destination === 'site';
     let url, signingKey;
+    if (event.body.siteId && scoped && event.body.siteId !== event.siteId) throw new Error('Site mismatch');
     if (scoped) {
       const site = await store.site(event.siteId);
       if (!site?.active || site.id !== event.siteId || !site.hook?.enabled) throw new Error('Delivery paused');
       url = hookUrl(site.origin);
       signingKey = openHook(site);
     } else {
+      if (event.destination === 'shop' && event.body.siteId) {
+        const site = await store.site(event.body.siteId);
+        if (!site?.active || site.hook || !settings.shopWebhook?.origins.has(site.origin)) {
+          throw new Error('Legacy delivery paused');
+        }
+      }
       const target = destination(event, settings);
       url = target.url;
       signingKey = secret(target.key);
     }
     const post = scoped && fetcher === fetch ? postSiteHook : fetcher;
     const response = await post(url, {
-      method: 'POST', body, redirect: 'error', signal: AbortSignal.timeout(4500),
+      method: 'POST', body, redirect: 'error', signal: AbortSignal.timeout(12_000),
       headers: {
         'content-type': 'application/json', 'x-gateway-event-id': id, 'x-gateway-timestamp': timestamp,
         'x-gateway-signature': 'sha256=' + mac(signingKey, timestamp + '.' + body)
       }
     });
-    delivered = response.ok;
+    // A storefront SPA may rewrite a missing API route to its HTML home page with HTTP 200.
+    const contentType = response.headers?.get?.('content-type') ?? response.headers?.['content-type'] ?? '';
+    delivered = response.ok && !/^text\/html\b/i.test(contentType);
     void response.body?.cancel().catch(() => {});
   } catch {
     // The event is already persisted. The retry job can deliver it later.
   }
-  return store.event(id, current => {
+  const result = await store.event(id, current => {
     if (!current || current.leaseUntil !== event.leaseUntil) return;
     const next = { ...current, leaseUntil: 0 };
     if (delivered) next.deliveredAt = now;
@@ -61,6 +81,11 @@ export async function sendEvent(store, settings, id, now = Date.now(), fetcher =
     else next.nextAt = now + Math.min(2 ** (current.attempts - 1) * 60_000, 3600_000);
     return next;
   });
+  if (schedule && result.changed && !delivered && !result.value.failedAt) {
+    try { await schedule(id, result.value); }
+    catch { console.error('Webhook retry scheduling failed; retained for maintenance'); }
+  }
+  return result;
 }
 
 export async function retryEvents(store, settings, now = Date.now(), fetcher = fetch) {

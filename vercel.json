@@ -11,6 +11,10 @@
       "maxDuration": 60,
       "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "gmail-backups" }]
     },
+    "api/payment-retry.js": {
+      "maxDuration": 60,
+      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "payment-webhook-retries" }]
+    },
     "api/maintenance.js": {
       "maxDuration": 60
     }

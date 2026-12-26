@@ -368,8 +368,8 @@ function complete(state, order, verification, now, settings) {
   const siteDelivery = order.source === 'storefront' && site?.active && site.hook?.enabled;
   const shopOrder = !site?.hook && /^GS:ORDNUM\d{20}:[\w-]+:\d{5,15}$/.test(order.reference) && (
     order.source === 'garena-shop' ||
-    (order.source === 'storefront' && order.siteId &&
-      settings.shopWebhook?.origins.has(state.sites[order.siteId]?.origin)));
+    (order.source === 'storefront' && site?.active &&
+      settings.shopWebhook?.origins.has(site.origin)));
   const shopDelivery = shopOrder && settings.shopWebhook;
   if (!siteDelivery && !shopDelivery && (!settings.webhookUrl || order.source === 'garena-shop' || order.siteId)) return null;
   const type = 'payment.succeeded';
@@ -378,7 +378,7 @@ function complete(state, order, verification, now, settings) {
     createdAt: now, attempts: 0, nextAt: now,
     ...(siteDelivery && { destination: 'site', siteId: site.id }),
     ...(shopDelivery && { destination: 'shop' }),
-    body: { id, type, createdAt: now, payment: view(order, now) }
+    body: { id, type, createdAt: now, ...(site && { siteId: site.id }), payment: view(order, now) }
   };
   return id;
 }
