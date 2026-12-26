@@ -1,3 +1,4 @@
+import { distributed, supabaseStore } from './storage.mjs';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { get, insert, transaction } from './database.mjs';
 
@@ -101,6 +102,7 @@ async function admitReservation(db, input) {
   } else active++;
   try {
     if (performance.now() - queuedAt > 27000) throw problem(503, 'Gateway busy. Retry with the same key.');
+    if (db.reserveAtomic) return await db.reserveAtomic(input, reserve);
     return await createReservation(db, input);
   } finally {
     if (waiting.length) waiting.shift()();
@@ -144,7 +146,7 @@ async function createReservation(db, input) {
   throw problem(503, 'Reservation busy. Retry with the same request ID.');
 }
 
-export function paymentStore(settings, db = { get, insert, transaction }) {
+export function paymentStore(settings, db = distributed() ? supabaseStore() : { get, insert, transaction }) {
   return {
     async create(input) {
       const identity = [input.amount, input.reference];
@@ -184,7 +186,9 @@ export function paymentStore(settings, db = { get, insert, transaction }) {
       const id = await db.get(ROOT + '/gatewayOrders/' + reference);
       return id ? this.get(id) : null;
     },
-    snapshot() { return db.get(ROOT); },
+    syncTransaction: db.reserveAtomic ? db.transaction : undefined,
+    knownAlerts: db.knownAlerts,
+    dueEvents: db.dueEvents,
     alerts() { return db.get(ROOT + '/alerts'); },
     orders() { return db.get(ROOT + '/orders'); },
     async fail(id, now = Date.now()) {
@@ -229,7 +233,17 @@ export function paymentStore(settings, db = { get, insert, transaction }) {
           changed = true;
         });
         return changed ? state : undefined;
-      });
+      }, { observation:true, keys:[
+        ...keys.map(key=>['alerts',key]),
+        ...events.flatMap(({evidence:a})=>{
+          if (!a) return [];
+          const gwp = a.paytmReceiptId?.toUpperCase() || a.gatewayReference;
+          const keys = gatewayReferencePattern.test(gwp) ? [['gatewayOrders',gwp]] : [];
+          if (a.reference) keys.push(['references',digest(a.reference)]);
+          if (a.paytmReceiptId) keys.push(['references',digest('paytm-receipt:'+a.paytmReceiptId)]);
+          return keys;
+        })
+      ] });
       return keys.map(key => result.value.alerts[key]);
     },
     async confirm(id, reference, now = Date.now(), verifiedAmount = null) {
@@ -252,10 +266,11 @@ export function paymentStore(settings, db = { get, insert, transaction }) {
         order.confirmedReference = reference;
         if (order.status !== 'succeeded') complete(state, order, 'dashboard_verified', now, settings);
         return state;
-      });
+      }, { keys:[['orders',id],['references',key]] });
       return result.value.orders[id];
     },
     async recheckLegacyAndroid(id, now = Date.now()) {
+      if (db.reserveAtomic) throw problem(409, 'Legacy Android recheck is disabled on the new ledger');
       const result = await db.transaction(ROOT, existing => {
         const state = initialize(existing);
         const order = state.orders[id];
@@ -273,6 +288,7 @@ export function paymentStore(settings, db = { get, insert, transaction }) {
       return result.value.orders[id];
     },
     async maintain(now = Date.now()) {
+      if (db.maintain) return db.maintain();
       return db.transaction(ROOT, existing => {
         if (!existing) return;
         const state = initialize(existing);

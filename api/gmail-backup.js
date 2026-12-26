@@ -1,3 +1,4 @@
+import { distributed, heartbeat, defer } from '../server/storage.mjs';
 import { QueueClient } from '@vercel/queue';
 import { settings } from '../server/config.mjs';
 import { paymentStore } from '../server/payments.mjs';
@@ -11,5 +12,6 @@ export default queue.handleNodeCallback(async ({ kind, id }) => {
   if (process.env.GATEWAY_V2_ENABLED !== 'true' || process.env.GMAIL_AUTO_CONFIRM !== 'true') return;
   const config = settings();
   const store = paymentStore(config);
-  await syncMailbox(store, ids => Promise.all(ids.map(event => sendEvent(store, config, event))));
+  const report = await syncMailbox(store, ids => Promise.all(ids.map(event => sendEvent(store, config, event))));
+  if (distributed() && report) defer(heartbeat('gmail',report));
 });

@@ -143,7 +143,9 @@ export async function pollGmail(store, now = Date.now(), fetcher = fetch, onVeri
       await sync.save(cursor);
       continue;
     }
-    if (listing.ids.length) known ??= { ...await store.alerts() };
+    if (listing.ids.length && store.knownAlerts) {
+      known = await store.knownAlerts(listing.ids.map(id=>digest('gmail:'+id)));
+    } else if (listing.ids.length) known ??= { ...await store.alerts() };
     const ids = listing.ids.filter(id => /^[\w-]+$/.test(id) && !known[digest('gmail:' + id)]);
     for (let i = 0; i < ids.length; i += 8) {
       if (Date.now() >= deadline) return result(true);

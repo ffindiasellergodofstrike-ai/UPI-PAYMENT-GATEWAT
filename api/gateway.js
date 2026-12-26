@@ -1,3 +1,4 @@
+import { storageHealth } from '../server/storage.mjs';
 import { waitUntil } from '@vercel/functions';
 import { scheduleBackups, enqueueSync } from '../server/backups.mjs';
 import { openHook, sealHook } from '../server/site-hooks.mjs';
@@ -104,6 +105,11 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
     const action = req.query.action;
     const dashboard = dashboardActions.includes(action);
     try {
+      if (action === 'storage-check' && req.method === 'POST') {
+        requireBearer(req, 'GATEWAY_ADMIN_KEY');
+        const report = await storageHealth();
+        return send(report.supabase && report.distinct ? 200 : 503,report);
+      }
       if (action === 'health' && req.method === 'GET') return send(200, { ok: true, paymentsEnabled: process.env.GATEWAY_V2_ENABLED === 'true' });
       if (!dashboard && !['create', 'status', 'verify', 'checkout', 'android', 'gmail-push', 'confirm', 'fail', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');
       const read = ['dashboard-site-read', 'cron', 'status', 'dashboard-orders', 'dashboard-alerts', 'dashboard-gmail'].includes(action);

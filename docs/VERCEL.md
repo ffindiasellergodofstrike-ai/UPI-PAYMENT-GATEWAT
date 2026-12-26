@@ -55,6 +55,19 @@ Monitor queue failures, delayed mail and quota errors. The worker reserves up to
 
 Run `TEST_LOCAL_RTDB=1 npm test` with a local Realtime Database emulator listening on 127.0.0.1 port 9009 for the cross-worker lease test. The 700 and 1,500 receipt tests use simulated time, Gmail responses and in-memory orders.
 
-## Reserved environment variables
+## Supabase and four Firebase databases
 
-Production placeholders for Firebase 2 (success history), 3 (webhook delivery) and 4 (monitoring) use `FIREBASE_N_DATABASE_URL`, `FIREBASE_N_CLIENT_EMAIL` and `FIREBASE_N_PRIVATE_KEY` with N replaced by the number. Use each database root HTTPS URL and its own service account. Keep `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` server-side. These values are reserved for a later migration. Filling them does not switch stores or copy payment data. Keep the original Firebase credentials in place.
+The default mode is `GATEWAY_STORAGE_MODE=firebase`, including when unset. This preserves the current Firebase ledger and Gmail cursor until a separate cutover. Production builds run `scripts/check-storage.mjs` after unit tests. It writes and reads one health timestamp in each database and exercises a transient Supabase row. A missing connection or repeated RTDB root blocks deployment. An administrator can repeat the check with POST `/api/gateway?action=storage-check` and the gateway admin bearer. The response contains booleans only.
+
+Use the original Firebase credentials and three additional sets of `FIREBASE_N_DATABASE_URL`, `FIREBASE_N_CLIENT_EMAIL`, `FIREBASE_N_PRIVATE_KEY` for N = 2, 3 and 4. Configure private server-only RTDB rules. For Supabase set the project root HTTPS `SUPABASE_URL` and server-side `SUPABASE_SERVICE_ROLE_KEY`. Apply the SQL in `supabase/migrations` to the dedicated project. Use neither the public anon key nor a browser key.
+
+In Supabase mode the indexed rows hold the authoritative order, customer metadata for recovery, idempotency and reference claims, site settings, Gmail cursor, alerts and durable webhook outbox. Confirmation writes all changed rows atomically and checks the revisions of the records used for matching. A failed Supabase call stops the operation. Never silently switch to the old ledger.
+
+Firebase 1 holds pending and failed copies, Firebase 2 receives successful order details, Firebase 3 receives webhook delivery metadata and Firebase 4 stores the latest Gmail and maintenance health. Copies use separate paths under `upigateway` and revision checks. A success overwrites the pending copy with an archive marker only after the success copy is saved. A failed projection remains dirty until a retry succeeds. Maintenance drains dirty rows and prunes old alerts, completed outbox events and synced unpaid orders. Monitor dirty backlog, retained indexes, customer history, Firebase storage and traffic. The paid history and projections require a retention and archival policy before sustained use.
+
+### Separate cutover
+
+1. Take a secure backup of the current ledger. Stop all writes, drain requests, pause background consumers and hold incoming notifications for replay. Ensure every instance uses the same deployment. Do not cut over during active QR sessions.
+2. In a trusted server environment with all server secrets loaded, run `node scripts/migrate-ledger.mjs --writers-stopped`. It copies and verifies the original data and checks for source changes. It leaves the original untouched and writes a readiness marker only after verification. Resolve conflicts before switching.
+3. Set `GATEWAY_STORAGE_MODE=supabase`, redeploy, verify a known order and reconcile held receipts before reopening checkout. Run maintenance until copies have caught up. After the first new write, rollback requires reconciling both ledgers while writes are stopped.
+4. For isolated integration tests use a disposable PostgREST instance with the schema applied and a local test role on 127.0.0.1:3180 and a local Firebase emulator on 127.0.0.1:9009. Run `TEST_LOCAL_STORAGE=1 TEST_LOCAL_RTDB=1 npm test`. Optional `TEST_STORAGE_BURST=700` or `1500` simulates five stores and parsed Gmail evidence. Never point these tests at production.

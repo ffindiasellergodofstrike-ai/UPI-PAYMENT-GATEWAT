@@ -33,7 +33,7 @@ export async function scheduleBackups(order, publish = send, now = Date.now()) {
 // Keep sync metadata outside checkoutV2 so lease changes never invalidate a
 // payment transaction. A crashed worker loses its lease after the function limit.
 export async function syncMailbox(store, onVerified, {
-  write = transaction, publish = send, clock = Date.now, fetcher = fetch
+  write = store.syncTransaction ?? transaction, publish = send, clock = Date.now, fetcher = fetch
 } = {}) {
   const path = 'gmailSync/' + digest(JSON.stringify([
     process.env.GMAIL_MAILBOX, process.env.GMAIL_ALERT_LABEL_ID, process.env.GMAIL_ALERT_SENDERS

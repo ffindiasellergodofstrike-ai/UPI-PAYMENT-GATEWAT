@@ -2,31 +2,31 @@ import { createSign } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 
 const BATCH_LIMIT = 24;
+const ALERT_BATCH_LIMIT = 250;
 const CONFLICT_LIMIT = 20;
 const CONFLICT_BUDGET_MS = 15_000;
 const writeQueues = new Map();
-let cached;
-let refreshing;
+const tokens = new Map();
 
-function config() {
-  const url = new URL(process.env.FIREBASE_DATABASE_URL || 'https://invalid.invalid');
+export function firebaseConfig(index = 1) {
+  const prefix = index === 1 ? 'FIREBASE_' : 'FIREBASE_' + index + '_';
+  const url = new URL(process.env[prefix + 'DATABASE_URL']?.trim() || 'https://invalid.invalid');
   if (url.protocol !== 'https:' ||
       !/^[a-z0-9-]+(?:\.[a-z0-9-]+)?\.(firebaseio\.com|firebasedatabase\.app)$/.test(url.hostname) ||
       url.port || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
     throw Error('Invalid database URL');
   }
-  const email = process.env.FIREBASE_CLIENT_EMAIL;
-  const key = process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n');
+  const email = process.env[prefix + 'CLIENT_EMAIL']?.trim();
+  const key = process.env[prefix + 'PRIVATE_KEY']?.trim()?.replace(/\\n/g, '\n');
   if (!email || !key) throw Error('Database credentials missing');
   return { url: url.origin, email, key };
 }
 
 export function dbConfigured() {
-  try { config(); return true; } catch { return false; }
+  try { firebaseConfig(); return true; } catch { return false; }
 }
 
-async function refreshToken() {
-  const { email, key } = config();
+async function refreshToken({email, key}) {
   const now = Math.floor(Date.now() / 1000);
   const enc = x => Buffer.from(JSON.stringify(x)).toString('base64url');
   const claim = enc({ alg: 'RS256', typ: 'JWT' }) + '.' + enc({
@@ -42,26 +42,33 @@ async function refreshToken() {
   if (!response.ok) throw Error('Database authentication failed');
   const result = await response.json();
   if (!result.access_token) throw Error('Database token missing');
-  cached = { value: result.access_token, expires: Date.now() + Number(result.expires_in || 3600) * 1000 };
-  return cached.value;
+  return { value: result.access_token, expires: Date.now() + Number(result.expires_in || 3600) * 1000 };
 }
 
-async function token() {
-  if (cached && cached.expires > Date.now() + 60_000) return cached.value;
-  refreshing ??= refreshToken().finally(() => { refreshing = undefined; });
+async function token(index) {
+  const config = firebaseConfig(index);
+  const cached = tokens.get(index);
+  if (cached?.expires > Date.now() + 60000) return cached.value;
+  if (cached?.refreshing) return cached.refreshing;
+  const refreshing = refreshToken(config).then(result => {
+    tokens.set(index, result);
+    return result.value;
+  }).catch(error => { tokens.delete(index); throw error; });
+  tokens.set(index, { refreshing });
   return refreshing;
 }
 
-async function request(path, { method = 'GET', data, etag, query, readTag = false } = {}) {
+export async function request(path, { index = 1, method = 'GET', data, etag, query, readTag = false } = {}) {
   if (!/^[a-zA-Z0-9_/-]+$/.test(path)) throw Error('Invalid database path');
-  const { url } = config();
+  const { url } = firebaseConfig(index);
   const endpoint = new URL(url + '/upigateway/' + path + '.json');
   for (const [key, value] of Object.entries(query || {})) endpoint.searchParams.set(key, String(value));
-  const headers = { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' };
+  const headers = { Authorization: 'Bearer ' + await token(index), 'Content-Type': 'application/json' };
   if (readTag) headers['X-Firebase-ETag'] = 'true';
   if (etag) headers['if-match'] = etag;
+  if (method === 'PUT' && path !== 'checkoutV2') await paceChildWrite();
   const response = await fetch(endpoint, {
-    method, headers, body: data === undefined ? undefined : JSON.stringify(data),
+    method, headers, redirect: 'error', body: data === undefined ? undefined : JSON.stringify(data),
     signal: AbortSignal.timeout(8000)
   });
   const tag = response.headers.get('etag');
@@ -85,6 +92,21 @@ export async function get(path, query) {
   return (await request(path, { query })).value;
 }
 
+// Smooth bursts from this instance. Leave room for ledger confirmations
+// and maintenance writes. Separate instances have separate clocks.
+const childWrites = [];
+async function paceChildWrite() {
+  for (;;) {
+    const now = performance.now();
+    while (childWrites.length && childWrites[0] <= now - 100) childWrites.shift();
+    if (childWrites.length < 80) {
+      childWrites.push(now);
+      return;
+    }
+    await pause(Math.max(1, Math.ceil(childWrites[0] + 100 - now)));
+  }
+}
+
 // Firebase REST null_etag creates a single absent child atomically. Never
 // retry a write without the precondition, even after a lost response.
 export async function insert(path, data) {
@@ -95,9 +117,9 @@ export async function insert(path, data) {
   return { changed: false, value };
 }
 
-export function transaction(path, mutate, { immutable = false } = {}) {
+export function transaction(path, mutate, { immutable = false, observation = false } = {}) {
   return new Promise((resolve, reject) => {
-    const operation = { mutate, immutable, resolve, reject };
+    const operation = { mutate, immutable, observation, resolve, reject };
     const pending = writeQueues.get(path);
     if (pending) {
       pending.push(operation);
@@ -113,7 +135,11 @@ export function transaction(path, mutate, { immutable = false } = {}) {
 async function drain(path, queue) {
   try {
     while (queue.length) {
-      const batch = queue.splice(0, BATCH_LIMIT);
+      // Only bank observations consume a final, shared snapshot. Other
+      // callers require their intermediate results (e.g. webhook leases).
+      let count = 0;
+      while (count < ALERT_BATCH_LIMIT && queue[count]?.observation) count++;
+      const batch = queue.splice(0, count || BATCH_LIMIT);
       try {
         const outcomes = await commit(path, batch);
         batch.forEach((operation, index) => {
@@ -137,7 +163,24 @@ async function commit(path, batch) {
     if (!snapshot.etag) throw Error('Database concurrency check missing');
     let value = snapshot.value;
     let changed = false;
-    const outcomes = batch.map(operation => {
+    let outcomes;
+    if (batch.length > 1 && batch.every(operation => operation.observation)) {
+      // Copy the ledger once. Each observer reads only its own immutable
+      // audit record after commit. Discard the entire draft on exceptions.
+      try {
+        const draft = structuredClone(value ?? {});
+        outcomes = batch.map(operation => {
+          const next = operation.mutate(draft);
+          if (next !== undefined) changed = true;
+          return { changed: next !== undefined, value: draft };
+        });
+        value = draft;
+      } catch {
+        changed = false;
+        // Isolate a bad event using the ordinary per-operation copies.
+      }
+    }
+    outcomes ??= batch.map(operation => {
       try {
         const next = operation.mutate(batch.length === 1 || operation.immutable ? value : structuredClone(value));
         if (next === undefined) return { changed: false, value };
