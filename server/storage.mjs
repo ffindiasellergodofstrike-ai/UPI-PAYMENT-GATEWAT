@@ -230,4 +230,3 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
     }
   };
 }
-
