@@ -29,29 +29,3 @@ if (process.env.VERCEL_ENV === 'production') {
   }
   await import('./check-webhooks.mjs');
 }
-if (process.env.VERCEL_ENV==='production' && Date.now()<1798292173000) {
-  const {exportFile,exportOptions}=await import('../server/dashboard-export.mjs');
-  const {deliver}=await import('../server/archive.mjs');
-  const now=Date.now();
-  const options=exportOptions({report:'orders',format:'xlsx'});
-  options.name='Gateway_Delivery_Test.xlsx';
-  const rows=['succeeded','expired','failed'].map((status,i)=>({
-    id:'TEST-'+(i+1),reference:'DEMO-ONLY-'+(i+1),source:'storefront',siteId:'1'.repeat(32),
-    siteName:'TEST ONLY',customer:{name:'Demo Customer '+(i+1),email:'demo'+i+'@example.invalid'},
-    status:status==='expired'?'pending':status,requestedPaise:1000,payablePaise:1000,
-    gatewayReference:'TEST-GWP-'+(i+1),createdAt:now-600000,expiresAt:now-300000,
-    ...(i===0?{succeededAt:now-500000}:{} )
-  }));
-  const file=await exportFile(rows,options,now);
-  if (file.count!==3 || file.data.subarray(0,2).toString()!=='PK') throw Error('Invalid fixture');
-  const chat=process.env.TELEGRAM_CHAT_ID?.trim(), bot=process.env.TELEGRAM_BOT_TOKEN?.trim();
-  if (!/^[1-9]\d{0,15}$/.test(chat||'') || !/^\d+:[\w-]{30,}$/.test(bot||'')) throw Error('Invalid Telegram configuration');
-  try {
-    await deliver(file,chat,bot,async(url,init)=>{
-      const response=await fetch(url,init);
-      console.log('Smoke HTTP',response.status);
-      return response;
-    });
-    console.log('Private Telegram receipt verified',file.count,file.data.length);
-  } catch { throw Error('Telegram receipt unavailable'); }
-}
