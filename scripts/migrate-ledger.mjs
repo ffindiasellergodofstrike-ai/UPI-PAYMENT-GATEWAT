@@ -29,6 +29,7 @@ if (process.argv[1]?.endsWith('/migrate-ledger.mjs')) {
   if (!health.distinct || !health.supabase || health.migrated) throw Error('Storage unavailable or already migrated');
   const source=async()=>({...await get('checkoutV2'),gmailSync:await get('gmailSync') || {}});
   const snapshot=await source();
+  if (Object.keys(snapshot.orders||{}).length<358 || Object.values(snapshot.orders).some(o=>o.status==='pending' && o.expiresAt>Date.now())) throw Error('Check ledger inventory');
   const total=await copyRecords(snapshot);
   if (!isDeepStrictEqual(snapshot,await source())) throw Error('Source changed during copy. Do not switch.');
   for (const bucket of ['orders','sites','references','idempotency','gatewayOrders','outbox','alerts','slots','gmailSync']) {

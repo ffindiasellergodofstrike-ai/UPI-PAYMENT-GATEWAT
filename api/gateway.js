@@ -1,4 +1,3 @@
-import { allowTraffic } from '../server/storage.mjs';
 import { storageHealth } from '../server/storage.mjs';
 import { waitUntil } from '@vercel/functions';
 import { scheduleBackups, enqueueSync } from '../server/backups.mjs';
@@ -106,7 +105,6 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
     const action = req.query.action;
     const dashboard = dashboardActions.includes(action);
     try {
-      await allowTraffic();
       if (action === 'storage-check' && req.method === 'POST') {
         requireBearer(req, 'GATEWAY_ADMIN_KEY');
         const report = await storageHealth();
