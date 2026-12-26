@@ -1,4 +1,4 @@
-import { runBackup, scheduleBackups } from '../server/backups.mjs';
+import { scheduleBackups } from '../server/backups.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { gateway } from '../api/gateway.js';
@@ -1352,40 +1352,13 @@ test('UPI instructions carry exact INR and the GWP ID from ₹1 to ₹1,00,000',
   }
 });
 
-test('two delayed Gmail jobs and concurrent status checks share at most two claims', async () => {
-  const settings = { ...config, gmailAutoConfirm: true };
-  const store = paymentStore(settings, memoryDatabase());
-  const { order } = await store.create(orderInput('two-checks', now));
+test('700 orders share recovery ticks through the first tick after expiry', async () => {
   const jobs = [];
-  await scheduleBackups(order, async (topic, data, options) => jobs.push({ topic, data, options }), now);
-  assert.deepEqual(jobs.map(x => x.options.delaySeconds), [180, 298]);
-  assert.equal(new Set(jobs.map(x => x.options.idempotencyKey)).size, 2);
-  const scans = [];
-  const scan = async (_, time, fetcher, deliver, target) => {
-    assert.equal(target.id, order.id);
-    scans.push(time - now);
-    return { observed: 0 };
-  };
-  const run = (stage, age) => runBackup(store, settings, order.id, stage, now + age, scan);
-  await run('first', 179999);
-  await Promise.all([run('first', 180000), run('first', 180000)]);
-  await run('first', 221000);
-  await run('final', 297999);
-  await Promise.all([run('final', 298000), run('final', 298000)]);
-  await run('final', 300100);
-  assert.deepEqual(scans, [180000, 298000]);
-});
-
-test('backup skips paid, cancelled, disabled and stale QR checks', async () => {
-  const settings = { ...config, gmailAutoConfirm: true };
-  const store = paymentStore(settings, memoryDatabase());
-  for (const kind of ['paid', 'cancelled', 'disabled', 'stale']) {
-    const { order } = await store.create(orderInput(kind, now));
-    if (kind === 'paid') await store.confirm(order.id, '321654987012', now + 1000);
-    if (kind === 'cancelled') await store.fail(order.id, now + 1000);
-    await runBackup(store, { ...settings, gmailAutoConfirm: kind !== 'disabled' }, order.id,
-      'final', now + (kind === 'stale' ? 360001 : 298000), () => assert.fail('unexpected Gmail scan'));
-  }
+  const start = 180000 * 10000 + 120000;
+  const publish = async (topic, data, options) => jobs.push({topic,data,options});
+  await Promise.all(Array.from({length:700}, () => scheduleBackups({ expiresAt:start+300000 },publish,start)));
+  assert.deepEqual(jobs.map(job=>job.options.delaySeconds), [60,240,420]);
+  assert.ok(jobs.every(job=>job.data.kind==='mailbox' && !job.data.id));
 });
 
 test('500 independent reservations write only individual keys, mappings and orders', async () => {
@@ -1530,4 +1503,22 @@ test('a 200 HTML fallback is retried by ID, then a 204 stops delivery', async ()
   await sendEvent(store, config, data.id, now + 60_000, ok, enqueue);
   assert.equal((await store.outbox())[eventId].deliveredAt, now + 60_000);
   assert.equal(jobs.length, 1);
+});
+
+test('authenticated Gmail push is acknowledged only after queue acceptance', async () => {
+  const calls = [];
+  let rejectQueue = true;
+  const handler = gateway({
+    dbConfigured:()=>true, readSettings:()=>config, paymentStore:()=>({}),
+    requireGmailPush:async()=>{ calls.push('verified'); return '98765'; },
+    enqueueSync:async key=>{
+      calls.push(key);
+      if (rejectQueue) throw new Error('queue offline');
+    }
+  });
+  const push = () => request(handler,'gmail-push','POST',{body:{}});
+  assert.equal((await push()).status,503);
+  rejectQueue=false;
+  assert.equal((await push()).status,200);
+  assert.deepEqual(calls,['verified','push-98765','verified','push-98765']);
 });

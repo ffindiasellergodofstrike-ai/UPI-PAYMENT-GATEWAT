@@ -1,4 +1,3 @@
-import { dueStage } from './backup-time.mjs';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { get, insert, transaction } from './database.mjs';
 
@@ -157,14 +156,6 @@ export function paymentStore(settings, db = { get, insert, transaction }) {
         key: digest(input.key), gatewayNumber: randomInt(GATEWAY_REFERENCE_SPACE)
       };
       return admitReservation(db, candidate);
-    },
-    async claimBackup(id, stage, now) {
-      const result = await db.transaction(ROOT + '/orders/' + id, order => {
-        if (!order || order.account !== settings.account || order.backups?.[stage] ||
-            dueStage(order, now) !== stage) return;
-        return { ...order, backups: { ...order.backups, [stage]: now } };
-      });
-      return result.changed ? result.value : null;
     },
     get(id) { return db.get(ROOT + '/orders/' + id); },
     site(id) { return db.get(ROOT + '/sites/' + id); },

@@ -26,14 +26,14 @@ curl --fail-with-body "$GATEWAY_ORIGIN/api/maintenance" \
   -H "Authorization: Bearer $CRON_SECRET"
 ```
 
-The included daily Vercel cron renews the watch and provides a fallback scan. Gmail push triggers a scan as soon as Google delivers the notification. For retries between daily runs, use a plan that supports more frequent cron or call maintenance from a trusted scheduler. Set Vercel and Pub/Sub monitoring for failed requests so an expired watch or lost OAuth access is visible.
+The included daily Vercel cron renews the watch and provides a fallback scan. Gmail push enqueues an incremental scan after notification authentication. For retries between daily runs, use a plan that supports more frequent cron or call maintenance from a trusted scheduler. Set Vercel and Pub/Sub monitoring for failed requests so an expired watch or lost OAuth access is visible.
 
 ## 4. Connect and test the storefront
 
-1. From the storefront backend, call `POST /api/gateway?action=create`, save the returned gateway order ID, storefront reference and exact `payableAmount`, then redirect to `checkoutUrl`. Keep the API bearer credential on the backend.
-2. While the order is active, have the storefront backend call `GET /api/gateway?action=status&id=<uuid>` about every five seconds. Alternatively, call `POST /api/gateway?action=verify` with the stored ID, reference, exact amount and currency. Use bounded retries on network errors and fulfil only once after `succeeded` or `verified: true`.
+1. From the storefront backend, call `POST /api/gateway?action=create`, save the returned gateway order ID, storefront reference and exact `payableAmount`, then render the returned QR on the storefront or redirect to `checkoutUrl`. Keep the API bearer credential on the backend.
+2. Use signed webhooks for normal updates. If the connection fails, check `GET /api/gateway?action=status&id=<uuid>` after 30 seconds. To verify an order before fulfilment, call `POST /api/gateway?action=verify` with the stored ID, reference, exact amount and currency. Use bounded retries on network errors and fulfil only once after `succeeded` or `verified: true`.
 3. For a registered site, use **Websites → Webhook → Save & enable** and **Check saved status**. Only for legacy direct merchant orders, set `MERCHANT_WEBHOOK_URL` and `MERCHANT_WEBHOOK_SECRET`. The storefront should authenticate the signed raw body, store the event ID, and apply the order update idempotently. See the [API guide](API.md#signed-webhooks).
-4. Test one payment with Android running, then one while its delivery is delayed. Compare the test Paytm email **Order ID** to the `GWP` ID shown in checkout and confirm the status endpoint and webhook both report the exact payable amount. After Android reconnects, check that the same payment produced one success event.
+4. For Gmail-only testing leave Android disabled. Test an authorized staging receipt and a redelivery. Compare the test Paytm email **Order ID** to the `GWP` ID shown in checkout and confirm the status endpoint and webhook both report the exact payable amount. After redelivery, check that the same payment produced one success event.
 
 A checkout can expire before an email arrives. A delayed trusted receipt can still confirm the original order when its recorded payment time fits the reserved QR window. Match results that cannot establish an exact eligible payment leave the order unpaid.
 
@@ -45,8 +45,16 @@ Set `GMAIL_AUTO_CONFIRM=false` to pause Gmail push processing, scheduled mailbox
 
 Both sources update the same Firebase order. A transaction commits success and its webhook together, so a second valid signal for that order cannot create another success event.
 
-## Pending QR checks
+## Shared Gmail recovery
 
-With Gmail auto-confirm enabled, a newly created QR schedules two Vercel Queue messages at 180 and 298 seconds from creation. The private consumer uses Vercel project authentication. No new environment variable is required. Queue delivery and Gmail latency may vary. The status and hosted checkout routes also check for due work, using the same atomic Firebase claim for each stage. Each stage can start at most one scan, including on repeated delivery. No scans run for paid or cancelled orders. A delayed final callback has 60 seconds of grace to process an in-window receipt, without extending QR validity.
+The authenticated push handler acknowledges the notification after Vercel Queues accepts a mailbox job. Keep the `gmail-backups` trigger enabled. The gateway schedules shared three-minute recovery slots through the first slot after QR expiry. Customer status and checkout reads do not start Gmail scans. Daily maintenance still renews the watch and schedules recovery.
 
-The scan filters by GWP ID before recording evidence. Normal Gmail push, daily maintenance and webhook retries remain independent. Each scan may use multiple Gmail API calls. Monitor queue, function and Gmail usage. Storefronts must accept equal requested and payable amounts before opening checkout.
+The first run snapshots the mailbox history ID and scans the preceding 24 hours with pagination. Subsequent runs follow Gmail History, including label additions. Progress and a worker lease live in the original RTDB under `upigateway/gmailSync`, outside the payment ledger. A stale history ID restarts a bounded 24-hour search. Reconcile older gaps manually. No API key, message body or token for Gmail authentication is stored in the cursor.
+
+Monitor queue failures, delayed mail and quota errors. The worker reserves up to 80 full message reads per rolling minute for its mailbox configuration. Large bursts may outlast the QR timer. Verification still requires matching GWP, merchant, amount and payment time. A successful payment commits its outbox event atomically. Check a test receipt, duplicate delivery and queue retry in staging before rollout.
+
+Run `TEST_LOCAL_RTDB=1 npm test` with a local Realtime Database emulator listening on 127.0.0.1 port 9009 for the cross-worker lease test. The 700 and 1,500 receipt tests use simulated time, Gmail responses and in-memory orders.
+
+## Reserved environment variables
+
+Production placeholders for Firebase 2 (success history), 3 (webhook delivery) and 4 (monitoring) use `FIREBASE_N_DATABASE_URL`, `FIREBASE_N_CLIENT_EMAIL` and `FIREBASE_N_PRIVATE_KEY` with N replaced by the number. Use each database root HTTPS URL and its own service account. Keep `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` server-side. These values are reserved for a later migration. Filling them does not switch stores or copy payment data. Keep the original Firebase credentials in place.

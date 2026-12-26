@@ -7,7 +7,7 @@ const google = new OAuth2Client();
 
 async function json(fetcher, url, options = {}) {
   const response = await fetcher(url, { ...options, signal: AbortSignal.timeout(7000) });
-  if (!response.ok) throw new Error('Gmail request failed (' + response.status + ')');
+  if (!response.ok) throw Object.assign(new Error('Gmail request failed (' + response.status + ')'), { gmailStatus: response.status });
   return response.json();
 }
 
@@ -63,47 +63,118 @@ export async function requireGmailPush(req, data, verifier = google) {
   catch { throw problem(400, 'Invalid Gmail push message'); }
   if (typeof notification?.emailAddress !== 'string' || notification.emailAddress.toLowerCase() !== mailbox.toLowerCase() ||
       !/^\d+$/.test(notification.historyId ?? '')) throw problem(400, 'Invalid Gmail push mailbox or history ID');
+  return String(notification.historyId);
 }
 
-export async function pollGmail(store, now = Date.now(), fetcher = fetch, onVerified, target) {
-  if (!process.env.GMAIL_REFRESH_TOKEN) return { enabled: false };
+// Capture a history watermark BEFORE listing messages. New arrivals during
+// pagination are picked up by history.list after the last bootstrap page.
+async function pageOfMail(cursor, senders, label, headers, fetcher, now, sync) {
+  const history = Boolean(cursor.since);
+  if (sync && !history && !cursor.after) {
+    const profile = await json(fetcher, API + '/profile', { headers });
+    if (!/^\d+$/.test(profile.historyId) || (process.env.GMAIL_MAILBOX &&
+        profile.emailAddress?.toLowerCase() !== process.env.GMAIL_MAILBOX.toLowerCase())) {
+      throw new Error('Unexpected Gmail profile');
+    }
+    cursor = { watermark: profile.historyId, after: Math.floor((now - 86_400_000) / 1000),
+      before: Math.floor(now / 1000) + 1 };
+    await sync.save(cursor);
+  }
+  const url = new URL(API + (history ? '/history' : '/messages'));
+  if (history) {
+    url.searchParams.set('startHistoryId', cursor.since);
+    url.searchParams.append('historyTypes', 'messageAdded');
+    if (label) {
+      url.searchParams.append('historyTypes', 'labelAdded');
+      url.searchParams.set('labelId', label);
+    }
+  } else {
+    const before = cursor.before ? ' before:' + cursor.before : '';
+    url.searchParams.set('q', 'after:' + cursor.after + before + ' {' + senders.map(s => 'from:' + s).join(' ') + '}');
+    if (label) url.searchParams.set('labelIds', label);
+  }
+  if (cursor.page) url.searchParams.set('pageToken', cursor.page);
+  url.searchParams.set('maxResults', '40');
+  const data = await json(fetcher, url, { headers });
+  const ids = new Set();
+  if (history) {
+    if (!/^\d+$/.test(data.historyId)) throw new Error('Missing Gmail history ID');
+    for (const change of data.history || []) {
+      for (const item of change.messagesAdded || []) ids.add(item.message.id);
+      for (const item of change.labelsAdded || []) {
+        if (label && item.labelIds?.includes(label)) ids.add(item.message.id);
+      }
+    }
+  } else {
+    for (const message of data.messages || []) ids.add(message.id);
+  }
+  const page = data.nextPageToken;
+  if (page && page === cursor.page) throw new Error('Repeated Gmail page token');
+  const next = page ? { ...cursor, page } : { since: history ? data.historyId : cursor.watermark };
+  return { ids: [...ids], next, more: Boolean(page || cursor.watermark) };
+}
+
+export async function pollGmail(store, now = Date.now(), fetcher = fetch, onVerified, target, sync) {
+  if (!process.env.GMAIL_REFRESH_TOKEN) {
+    if (sync) throw new Error('Missing Gmail credentials');
+    return { enabled: false };
+  }
   const senders = (process.env.GMAIL_ALERT_SENDERS || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
   if (!senders.length || senders.some(s => !/^[\w.+-]+@[\w.-]+$/.test(s))) throw new Error('Gmail settings incomplete');
   const label = configuredLabel();
   const merchant = process.env.GMAIL_PAYTM_MERCHANT_NAME || process.env.PAYTM_PAYEE_NAME;
-  const deadline = Date.now() + 23_000;
+  const deadline = Date.now() + 23000;
   const headers = await gmailHeaders(fetcher);
-  const known = await store.alerts() || {};
-  const after = Math.floor((target ? target.createdAt - 1000 : now - 86_400_000) / 1000);
-  let pageToken;
-  let observed = 0;
-  let fetched = 0;
-  for (let page = 0; page < 5; page++) {
-    const url = new URL(API + '/messages');
-    url.searchParams.set('q', 'after:' + after + ' {' + senders.map(s => 'from:' + s).join(' ') + '}');
-    if (label) url.searchParams.set('labelIds', label);
-    if (pageToken) url.searchParams.set('pageToken', pageToken);
-    url.searchParams.set('maxResults', '50');
-    if (Date.now() >= deadline) return { enabled: true, fetched, observed, scanLimited: true };
-    const listing = await json(fetcher, url, { headers });
-    const messages = (listing.messages || []).filter(({ id }) => /^[\w-]+$/.test(id) && !known[digest('gmail:' + id)]);
-    for (let i = 0; i < messages.length; i += 8) {
-      if (Date.now() >= deadline) return { enabled: true, fetched, observed, scanLimited: true };
-      const full = await Promise.all(messages.slice(i, i + 8).map(({ id }) =>
-        json(fetcher, API + '/messages/' + id + '?format=full', { headers })
-      ));
-      const events = full.map(message => ({
+  // Explicit scans without a sync worker (including old targeted callers)
+  // have no history cursor. Keep the search window stable across pages.
+  let cursor = sync?.cursor || { after: Math.floor((target ? target.createdAt - 1000 : now - 86400000) / 1000) };
+  let known;
+  let observed = 0, fetched = 0, reset = false;
+  const result = scanLimited => ({ enabled: true, fetched, observed, scanLimited });
+  while (Date.now() < deadline) {
+    let listing;
+    try {
+      listing = await pageOfMail(cursor, senders, label, headers, fetcher, now, sync);
+    } catch (error) {
+      if (!sync || reset || !((cursor.since && error.gmailStatus === 404) ||
+          (cursor.page && error.gmailStatus === 400))) throw error;
+      reset = true;
+      cursor = {};
+      await sync.save(cursor);
+      continue;
+    }
+    if (listing.ids.length) known ??= { ...await store.alerts() };
+    const ids = listing.ids.filter(id => /^[\w-]+$/.test(id) && !known[digest('gmail:' + id)]);
+    for (let i = 0; i < ids.length; i += 8) {
+      if (Date.now() >= deadline) return result(true);
+      const group = ids.slice(i, i + 8);
+      if (sync && !await sync.reserve(group.length)) return result(true);
+      const full = await Promise.all(group.map(async id => {
+        try {
+          const message = await json(fetcher, API + '/messages/' + id + '?format=full', { headers });
+          if (message.id !== id) throw new Error('Gmail message ID mismatch');
+          return message;
+        } catch (error) {
+          if (error.gmailStatus !== 404) throw error;
+          // Deleted after listing. Never create payment evidence for it.
+          console.warn('Gmail receipt unavailable after listing');
+          return null;
+        }
+      }));
+      const events = full.filter(Boolean).map(message => ({
         source: 'gmail', eventId: message.id, evidence: gmailAlert(message, senders, merchant)
       })).filter(({ evidence }) => !target || (target.gatewayReference &&
         (evidence?.gatewayReference ?? evidence?.paytmReceiptId?.toUpperCase()) === target.gatewayReference));
       const results = events.length ? await store.observeBatch(events, now) : [];
+      for (const event of events) known[digest('gmail:' + event.eventId)] = true;
       fetched += full.length;
       observed += results.filter(outcome => outcome.orderId).length;
       const eventIds = results.filter(outcome => outcome.result === 'succeeded' && outcome.eventId).map(outcome => outcome.eventId);
       if (eventIds.length && onVerified) await onVerified([...new Set(eventIds)]);
     }
-    pageToken = listing.nextPageToken;
-    if (!pageToken) break;
+    cursor = listing.next;
+    if (sync) await sync.save(cursor);
+    if (!listing.more) return result(false);
   }
-  return { enabled: true, fetched, observed, scanLimited: Boolean(pageToken) };
+  return result(true);
 }
