@@ -30,6 +30,9 @@ function memoryDatabase() {
   };
   return {
     get,
+    insert(path, data) {
+      return this.transaction(path, current => current == null ? data : undefined);
+    },
     async transaction(path, mutate) {
       for (;;) {
         const previous = version;
@@ -1385,33 +1388,72 @@ test('backup skips paid, cancelled, disabled and stale QR checks', async () => {
   }
 });
 
-test('concurrent reservation batches preserve earlier snapshots and unique references', async () => {
-  let state = { alerts: { sentinel: { untouched: true } } };
-  const initial = state;
-  const snapshots = [];
+test('500 independent reservations write only individual keys, mappings and orders', async () => {
+  const data = new Map();
   const db = {
-    async transaction(path, mutate, options) {
-      assert.equal(path, 'checkoutV2');
-      assert.equal(options.immutable, true);
-      const next = mutate(state);
-      if (next !== undefined) state = next;
-      snapshots.push(state);
-      return { value: state, changed: next !== undefined };
+    async get(path) { return data.get(path); },
+    async insert(path, value) {
+      assert.match(path, /^checkoutV2\/(orders|gatewayOrders|idempotency)\/[^/]+$/);
+      const changed = !data.has(path);
+      if (changed) data.set(path, value);
+      return { changed, value: data.get(path) };
     }
   };
   const store = paymentStore(config, db);
   const orders = await Promise.all(Array.from({ length: 500 }, (_, i) =>
     store.create(orderInput('batch-' + i))));
   assert.equal(new Set(orders.map(x => x.order.gatewayReference)).size, 500);
-  assert.equal(initial.orders, undefined);
-  assert.equal(snapshots[0].alerts, initial.alerts);
-  for (const key of ['orders', 'idempotency', 'gatewayOrders']) {
-    assert.equal(Object.keys(snapshots[0][key]).length, 1);
-    assert.equal(Object.keys(state[key]).length, 500);
-  }
   assert.equal((await store.create(orderInput('batch-1'))).order.id, orders[1].order.id);
   await assert.rejects(store.create({ ...orderInput('batch-1'), amount: 70000 }), { status: 409 });
-  assert.equal(Object.keys(state.orders).length, 500);
+  assert.equal(data.size, 1500);
+});
+
+test('an interrupted write resumes on the same ID, even after maintenance or a collision', async () => {
+  for (const lost of ['idempotency', 'gatewayOrders', 'orders']) {
+    const db = memoryDatabase();
+    const insert = db.insert.bind(db);
+    let dropped = false, collision;
+    db.insert = async (path, data) => {
+      if (path.includes('/gatewayOrders/') && !collision) {
+        collision = path;
+        await insert(path, 'other-order');
+      }
+      const result = await insert(path, data);
+      if (result.changed && !dropped && path.startsWith('checkoutV2/' + lost + '/')) {
+        dropped = true;
+        throw Error('lost reply');
+      }
+      return result;
+    };
+    const store = paymentStore(config, db);
+    const input = orderInput('resume-' + lost);
+    await assert.rejects(store.create(input), /lost reply/);
+    const plan = await db.get('checkoutV2/idempotency/' + digest(input.key));
+    await store.maintain(now);
+    const retries = await Promise.all(Array.from({ length: 8 }, () => store.create({ ...input, now })));
+    const { order } = retries[0];
+    assert.equal(order.id, plan.id);
+    assert.equal(order.createdAt, input.now);
+    assert.equal(await db.get(collision), 'other-order');
+    assert.equal(await db.get('checkoutV2/gatewayOrders/' + order.gatewayReference), order.id);
+    assert.equal(new Set(retries.map(r => r.order.id)).size, 1);
+    assert.equal(retries.filter(r => r.created).length, lost === 'orders' ? 0 : 1);
+    await store.confirm(order.id, '123456789012', now, order.payablePaise);
+    await assert.rejects(store.fail(order.id, now), { status: 409 });
+    assert.equal((await store.create(input)).order.status, 'succeeded');
+  }
+});
+
+test('a site disabled before the second credential check never publishes a QR', async () => {
+  const db = memoryDatabase();
+  const store = paymentStore(config, db);
+  const id = 'a'.repeat(32);
+  await db.insert('checkoutV2/sites/' + id, { id, active: false, keyHash: 'test', name: 'Site' });
+  const input = { ...orderInput('website/' + id + '/one'), siteId: id, siteKeyHash: 'test' };
+  await assert.rejects(store.create(input), { status: 401 });
+  await db.transaction('checkoutV2/sites/' + id, site => ({ ...site, active: true, keyHash: 'rotated' }));
+  await assert.rejects(store.create(input), { status: 401 });
+  assert.equal(await db.get('checkoutV2/orders'), null);
 });
 
 test('five stores auto-confirm equal amounts, isolate signed retries and never replay delivered events', async () => {

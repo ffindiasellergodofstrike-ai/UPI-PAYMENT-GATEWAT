@@ -83,3 +83,9 @@ Storefronts can confirm orders using the [merchant verification API](docs/API.md
 Run `npm ci && npm test`. The tests simulate the Android and Gmail alerts, atomic order matching, browser checkout and signed webhook deliveries. Live verification requires merchant Android, Gmail and Firebase configuration.
 
 The Android notification format and exact-amount matching follow [PayGate](https://github.com/Phloraxx/payment-api). The Gmail design uses the read-only API and amount/UTR extraction approach documented by [YouPI-PG](https://github.com/youpi-pg/YouPI-PG/blob/main/docs/OBSERVERS_SETUP.md).
+
+## Local reservation load test
+
+Run `node scripts/load-checkout.mjs` for a network simulation. With a local Firebase Realtime Database emulator listening on 127.0.0.1 port 9009, run `node scripts/load-checkout.mjs --emulator`. Use an isolated emulator with test-only rules. The test creates five synthetic website keys, submits 300 orders per key at once, and checks the QR, store ownership, references and persisted order IDs. It uses a new demo namespace and never contacts a live merchant, Gmail, Meta or a payment provider.
+
+Each new reservation uses three conditional writes. Retries must keep the original site, idempotency key and body. The gateway limits concurrent reservations per function instance and returns 503 on overload. This test measures creation through the handler and QR generation only. Vercel concurrency, network latency, Firebase throughput, email backup jobs and payment confirmation traffic affect production capacity. Bank evidence and webhook outbox updates still use a shared ledger transaction.

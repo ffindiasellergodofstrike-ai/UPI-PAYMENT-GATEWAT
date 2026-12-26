@@ -1,6 +1,6 @@
 import { dueStage } from './backup-time.mjs';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
-import { get, transaction } from './database.mjs';
+import { get, insert, transaction } from './database.mjs';
 
 const ROOT = 'checkoutV2';
 const DAY = 86_400_000;
@@ -90,7 +90,62 @@ export function reserve(state, input) {
   return { state, id: input.id, created: true };
 }
 
-export function paymentStore(settings, db = { get, transaction }) {
+// Keep reservation bursts from exhausting sockets needed by status and webhook requests.
+// This bound is per function instance, not a project-wide Firebase quota.
+const waiting = [];
+let active = 0;
+async function admitReservation(db, input) {
+  const queuedAt = performance.now();
+  if (active >= 48) {
+    if (waiting.length >= 1800) throw problem(503, 'Gateway busy. Retry with the same key.');
+    await new Promise(resolve => waiting.push(resolve));
+  } else active++;
+  try {
+    if (performance.now() - queuedAt > 27000) throw problem(503, 'Gateway busy. Retry with the same key.');
+    return await createReservation(db, input);
+  } finally {
+    if (waiting.length) waiting.shift()();
+    else active--;
+  }
+}
+
+// Independent reservations must not contend on the ETag of the entire ledger.
+// The immutable key records a resumable plan. The order is the commit point:
+// no QR or payment is visible until the key and GWP mapping both exist.
+async function createReservation(db, input) {
+  const { key, fingerprint, id, gatewayNumber, now, siteId, account } = input;
+  const path = ROOT + '/idempotency/' + key;
+  const claim = await db.insert(path, { id, fingerprint, gatewayNumber, createdAt: now, account });
+  const plan = claim.value;
+  if (plan.fingerprint !== fingerprint || (plan.account && plan.account !== account)) {
+    throw problem(409, 'Idempotency key already used with different input');
+  }
+  const orderPath = ROOT + '/orders/' + plan.id;
+  if (!claim.changed) {
+    const prior = await db.get(orderPath);
+    if (prior) return { order: prior, created: false };
+    // Never reconstruct a deleted or legacy order from an incomplete index.
+    if (!Number.isSafeInteger(plan.gatewayNumber) || !Number.isSafeInteger(plan.createdAt) ||
+        now - plan.createdAt > UNPAID_RETENTION) throw problem(409, 'Order unavailable');
+  }
+  const site = siteId && await db.get(ROOT + '/sites/' + siteId);
+  const scratch = { sites: siteId ? { [siteId]: site } : {} };
+  for (let i = 0; i < 32; i++) {
+    const candidate = { ...input, id: plan.id, gatewayNumber: (plan.gatewayNumber + i) % GATEWAY_REFERENCE_SPACE, now: plan.createdAt };
+    const { state } = reserve(scratch, candidate);
+    const order = state.orders[plan.id];
+    const mapping = await db.insert(ROOT + '/gatewayOrders/' + order.gatewayReference, plan.id);
+    if (mapping.value === plan.id) {
+      const saved = await db.insert(orderPath, order);
+      return { order: saved.value, created: saved.changed };
+    }
+    // A rare reference collision. The same plan always probes in the same order.
+    delete state.idempotency[key];
+  }
+  throw problem(503, 'Reservation busy. Retry with the same request ID.');
+}
+
+export function paymentStore(settings, db = { get, insert, transaction }) {
   return {
     async create(input) {
       const identity = [input.amount, input.reference];
@@ -101,19 +156,7 @@ export function paymentStore(settings, db = { get, transaction }) {
         fingerprint: digest(JSON.stringify(identity)),
         key: digest(input.key), gatewayNumber: randomInt(GATEWAY_REFERENCE_SPACE)
       };
-      const result = await db.transaction(ROOT, state => {
-        // Only these three maps receive new entries. Keep earlier transaction
-        // outcomes intact without cloning every historical order and alert.
-        const next = reserve({
-          ...state,
-          orders: { ...state?.orders },
-          gatewayOrders: { ...state?.gatewayOrders },
-          idempotency: { ...state?.idempotency }
-        }, candidate);
-        return next.created ? next.state : undefined;
-      }, { immutable: true });
-      const orderId = result.value.idempotency[candidate.key].id;
-      return { order: result.value.orders[orderId], created: result.changed };
+      return admitReservation(db, candidate);
     },
     async claimBackup(id, stage, now) {
       const result = await db.transaction(ROOT + '/orders/' + id, order => {
@@ -154,18 +197,14 @@ export function paymentStore(settings, db = { get, transaction }) {
     alerts() { return db.get(ROOT + '/alerts'); },
     orders() { return db.get(ROOT + '/orders'); },
     async fail(id, now = Date.now()) {
-      const result = await db.transaction(ROOT, existing => {
-        const state = initialize(existing);
-        const order = state.orders[id];
+      const result = await db.transaction(ROOT + '/orders/' + id, order => {
         if (!order) throw problem(404, 'Order not found');
         if (order.account !== settings.account) throw problem(409, 'Order belongs to a different receiving account');
         if (order.status === 'failed') return;
         if (order.status !== 'pending') throw problem(409, 'Only an unpaid order can be marked failed');
-        order.status = 'failed';
-        order.failedAt = now;
-        return state;
+        return { ...order, status: 'failed', failedAt: now };
       });
-      return result.value.orders[id];
+      return result.value;
     },
     async observe(alert, now = Date.now()) {
       const [result] = await this.observeBatch([{ source: alert.source, eventId: alert.eventId, evidence: alert }], now);
@@ -262,7 +301,9 @@ export function paymentStore(settings, db = { get, transaction }) {
           (order.status === 'pending' || order.status === 'failed') &&
           Math.max(matchUntil(order), order.failedAt ?? 0) < now - UNPAID_RETENTION &&
           !protectedOrders.has(order.id));
-        remove(state.idempotency, request => !state.orders[request.id]);
+        // A reservation may be between claiming the key and committing its order.
+        remove(state.idempotency, request => !state.orders[request.id] &&
+          (!request.createdAt || request.createdAt < now - UNPAID_RETENTION));
         // Keep payment and gateway reference records to prevent reuse after order retention.
         return changed ? state : undefined;
       });
