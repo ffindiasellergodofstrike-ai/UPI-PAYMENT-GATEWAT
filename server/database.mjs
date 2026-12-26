@@ -2,6 +2,7 @@ import { createSign } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 
 const BATCH_LIMIT = 24;
+const ALERT_BATCH_LIMIT = 250;
 const CONFLICT_LIMIT = 20;
 const CONFLICT_BUDGET_MS = 15_000;
 const writeQueues = new Map();
@@ -60,6 +61,7 @@ async function request(path, { method = 'GET', data, etag, query, readTag = fals
   const headers = { Authorization: 'Bearer ' + await token(), 'Content-Type': 'application/json' };
   if (readTag) headers['X-Firebase-ETag'] = 'true';
   if (etag) headers['if-match'] = etag;
+  if (method === 'PUT' && path !== 'checkoutV2') await paceChildWrite();
   const response = await fetch(endpoint, {
     method, headers, body: data === undefined ? undefined : JSON.stringify(data),
     signal: AbortSignal.timeout(8000)
@@ -85,6 +87,21 @@ export async function get(path, query) {
   return (await request(path, { query })).value;
 }
 
+// Smooth bursts from this instance. Leave room for ledger confirmations
+// and maintenance writes. Separate instances have separate clocks.
+const childWrites = [];
+async function paceChildWrite() {
+  for (;;) {
+    const now = performance.now();
+    while (childWrites.length && childWrites[0] <= now - 100) childWrites.shift();
+    if (childWrites.length < 80) {
+      childWrites.push(now);
+      return;
+    }
+    await pause(Math.max(1, Math.ceil(childWrites[0] + 100 - now)));
+  }
+}
+
 // Firebase REST null_etag creates a single absent child atomically. Never
 // retry a write without the precondition, even after a lost response.
 export async function insert(path, data) {
@@ -95,9 +112,9 @@ export async function insert(path, data) {
   return { changed: false, value };
 }
 
-export function transaction(path, mutate, { immutable = false } = {}) {
+export function transaction(path, mutate, { immutable = false, observation = false } = {}) {
   return new Promise((resolve, reject) => {
-    const operation = { mutate, immutable, resolve, reject };
+    const operation = { mutate, immutable, observation, resolve, reject };
     const pending = writeQueues.get(path);
     if (pending) {
       pending.push(operation);
@@ -113,7 +130,11 @@ export function transaction(path, mutate, { immutable = false } = {}) {
 async function drain(path, queue) {
   try {
     while (queue.length) {
-      const batch = queue.splice(0, BATCH_LIMIT);
+      // Only bank observations consume a final, shared snapshot. Other
+      // callers require their intermediate results (e.g. webhook leases).
+      let count = 0;
+      while (count < ALERT_BATCH_LIMIT && queue[count]?.observation) count++;
+      const batch = queue.splice(0, count || BATCH_LIMIT);
       try {
         const outcomes = await commit(path, batch);
         batch.forEach((operation, index) => {
@@ -137,7 +158,24 @@ async function commit(path, batch) {
     if (!snapshot.etag) throw Error('Database concurrency check missing');
     let value = snapshot.value;
     let changed = false;
-    const outcomes = batch.map(operation => {
+    let outcomes;
+    if (batch.length > 1 && batch.every(operation => operation.observation)) {
+      // Copy the ledger once. Each observer reads only its own immutable
+      // audit record after commit. Discard the entire draft on exceptions.
+      try {
+        const draft = structuredClone(value ?? {});
+        outcomes = batch.map(operation => {
+          const next = operation.mutate(draft);
+          if (next !== undefined) changed = true;
+          return { changed: next !== undefined, value: draft };
+        });
+        value = draft;
+      } catch {
+        changed = false;
+        // Isolate a bad event using the ordinary per-operation copies.
+      }
+    }
+    outcomes ??= batch.map(operation => {
       try {
         const next = operation.mutate(batch.length === 1 || operation.immutable ? value : structuredClone(value));
         if (next === undefined) return { changed: false, value };

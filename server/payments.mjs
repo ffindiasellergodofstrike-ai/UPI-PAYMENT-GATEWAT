@@ -238,7 +238,7 @@ export function paymentStore(settings, db = { get, insert, transaction }) {
           changed = true;
         });
         return changed ? state : undefined;
-      });
+      }, { observation: true });
       return keys.map(key => result.value.alerts[key]);
     },
     async confirm(id, reference, now = Date.now(), verifiedAmount = null) {
