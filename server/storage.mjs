@@ -1,4 +1,6 @@
 import { waitUntil } from '@vercel/functions';
+import { send } from '@vercel/queue';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { firebaseConfig, request } from './database.mjs';
@@ -9,24 +11,41 @@ export function distributed() {
   return mode === 'supabase';
 }
 
-function unavailable() {
-  return Object.assign(new Error('Payment storage unavailable. Retry with the same order key.'), {status:503});
+function unavailable(reason = 'storage_unavailable', details = {}) {
+  return Object.assign(new Error('Payment storage unavailable. Retry with the same order key.'), {status:503, reason, ...details});
 }
 
-export async function rpc(op, args = {}) {
+export async function rpc(op, args = {}, timeoutMs = 8000) {
+  let url;
+  try { url = new URL(process.env.SUPABASE_URL); }
+  catch { throw unavailable('supabase_config'); }
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!key || url.protocol !== 'https:' || !/^[a-z0-9-]+\.supabase\.co$/.test(url.hostname) ||
+      url.username || url.password || url.port || url.pathname !== '/' || url.search || url.hash) throw unavailable('supabase_config');
+  const headers = { apikey:key, 'content-type':'application/json' };
+  if (!key.startsWith('sb_secret_')) headers.authorization = 'Bearer ' + key;
+  const reserve = op === 'reserve';
+  const signal = AbortSignal.timeout(timeoutMs);
+  let res;
   try {
-    const url = new URL(process.env.SUPABASE_URL);
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-    if (!key || url.protocol !== 'https:' || !/^[a-z0-9-]+\.supabase\.co$/.test(url.hostname) ||
-        url.username || url.password || url.port || url.pathname !== '/' || url.search || url.hash) throw unavailable();
-    const headers = { apikey:key, 'content-type':'application/json' };
-    if (!key.startsWith('sb_secret_')) headers.authorization = 'Bearer ' + key;
-    const res = await fetch(url.origin + '/rest/v1/rpc/upi_gateway', {
-      method:'POST', headers, body:JSON.stringify({op,args}), redirect:'error', signal:AbortSignal.timeout(8000)
+    res = await fetch(url.origin + '/rest/v1/rpc/' + (reserve ? 'upi_gateway_reserve' : 'upi_gateway'), {
+      method:'POST', headers, body:JSON.stringify(reserve ? {args} : {op,args}), redirect:'error', signal
     });
-    if (!res.ok) throw unavailable();
-    return await res.json();
-  } catch { throw unavailable(); }
+  } catch {
+    throw unavailable(signal.aborted ? 'supabase_timeout' : 'supabase_network', { retryAfter: 1 });
+  }
+  let payload;
+  try { payload = await res.json(); }
+  catch { if (signal.aborted) throw unavailable('supabase_timeout', { retryAfter: 1 }); }
+  if (!res.ok) {
+    const upstreamCode = /^(?:[0-9A-Z]{5}|PGRST\d{3})$/.test(payload?.code || '') ? payload.code : undefined;
+    const retryable = [429, 500, 502, 503, 504].includes(res.status);
+    const hint = res.headers.get('retry-after');
+    const retryAfter = retryable ? Math.min(3600, Math.max(1, Math.ceil(Number(hint) || (Date.parse(hint) - Date.now()) / 1000 || 1))) : undefined;
+    throw unavailable('supabase_http', { httpStatus: res.status, upstreamCode, retryAfter, serverRetryAfter: Boolean(hint) });
+  }
+  if (payload === undefined) throw unavailable('supabase_response');
+  return payload;
 }
 
 // Firebase stores recoverable views. Never infer a financial outcome from a
@@ -102,6 +121,30 @@ export function defer(task) {
   if (process.env.VERCEL==='1') waitUntil(safe);
 }
 
+let projectionJob;
+export function scheduleProjections() {
+  const now = Date.now();
+  const slot = Math.floor(now / 5000);
+  if (projectionJob?.slot === slot) return projectionJob.task;
+  const delaySeconds = Math.ceil(((slot + 1) * 5000 - now) / 1000) + 1;
+  const task = send('gateway-storage-projections', { kind: 'dirty' }, {
+    delaySeconds, retentionSeconds: 86400, idempotencyKey: 'storage-' + slot
+  }).catch(error => {
+    if (projectionJob?.slot === slot) projectionJob = undefined;
+    throw error;
+  });
+  projectionJob = { slot, task };
+  return task;
+}
+
+const reservationErrors = new Map([
+  ['unauthorized', [401, 'Unauthorized']],
+  ['inactive_site', [400, 'Choose an active website']],
+  ['return_origin', [400, 'Return URL must use the registered website origin']],
+  ['conflict', [409, 'Idempotency key already used with different input']],
+  ['order_unavailable', [409, 'Order unavailable']]
+]);
+
 const split = path => path.replace(/^checkoutV2\//,'').split('/');
 const rowKey = (bucket,id) => bucket + '/' + id;
 function unpack(rows) {
@@ -112,6 +155,9 @@ function unpack(rows) {
 
 export function supabaseStore(call = rpc, background = defer, projectRow = mirror) {
   let verified;
+  function projectChanges(rows) {
+    background(process.env.VERCEL === '1' ? scheduleProjections() : flush(rows, call, projectRow));
+  }
   async function ready() {
     verified ??= call('health').then(health=>{
       if (health?.version!==1 || !health.ready) throw unavailable();
@@ -140,9 +186,39 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
     if (result.length) {
       const values = new Map(changes.map(([b,k,,v])=>[rowKey(b,k),v]));
       const rows = result.map(([b,k,r])=>[b,k,r,values.get(rowKey(b,k))]);
-      background(flush(rows,call,projectRow));
+      projectChanges(rows);
     }
     return true;
+  }
+
+  async function reserveAtomic(input, timings) {
+    const started = performance.now();
+    let result;
+    try {
+      if (timings) timings.supabaseAttempts = 1;
+      result = await call('reserve', input, 4000);
+    } catch (error) {
+      // A lost response can follow a committed transaction. The exact request
+      // identity must survive this replay, including the fingerprint and draft.
+      if (error.retryAfter !== 1 || error.httpStatus === 429 || error.serverRetryAfter) throw error;
+      if (timings) {
+        timings.supabaseAttempts = 2;
+        timings.supabaseFirstFailure = error.reason;
+        if (error.httpStatus) timings.supabaseFirstStatus = error.httpStatus;
+      }
+      await pause(150 + Math.random() * 200);
+      result = await call('reserve', input, Math.max(1000, 7000 - Math.ceil(performance.now() - started)));
+    }
+    if (!result?.order) {
+      const [status, message] = reservationErrors.get(result?.error) ?? [];
+      if (status) throw Object.assign(new Error(message), { status, reason: result.error });
+      const reason = result?.error === 'not_ready' ? 'storage_not_ready'
+        : result?.error === 'site_changed' ? 'site_changed' : 'reservation_unavailable';
+      throw unavailable(reason, { retryAfter: 1 });
+    }
+    if (result.created) projectChanges([['orders', result.order.id, result.revision, result.order]]);
+    else if (process.env.VERCEL === '1') background(scheduleProjections());
+    return { order: result.order, created: result.created };
   }
 
   // Resolve GWP to order, then read only affected keys and site settings.
@@ -182,48 +258,47 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
     throw unavailable();
   }
 
+  async function drainProjections() {
+    await ready();
+    const report={processed:0,deferred:0,pending:false};
+    const deadline=performance.now()+11000;
+    do {
+      const rows=await call('dirty');
+      if (!rows.length) {
+        report.pending = false;
+        break;
+      }
+      const part=await flush(rows,call,projectRow);
+      report.processed+=part.processed;
+      report.deferred+=part.deferred;
+      report.pending=part.deferred>0 || rows.length===100;
+      if (part.deferred || rows.length<100) break;
+    } while(performance.now()<deadline);
+    return report;
+  }
+
   return {
     transaction,
+    reserveAtomic,
     async get(path) {
       const [b,k]=split(path);
       return k ? (await read([[b,k]]))[0]?.[3] ?? null : page(b);
     },
     async knownAlerts(ids) { return unpack(await read(ids.map(id=>['alerts',id]))).alerts || {}; },
     dueEvents:now=>page('outbox',now),
-    async reserveAtomic(input, reserve) {
-      for (let i=0;i<10;i++) {
-        const keys=[['idempotency',input.key]];
-        if (input.siteId) keys.push(['sites',input.siteId]);
-        const rows=await read(keys);
-        const state=unpack(rows);
-        const site=rows.find(([b])=>b==='sites');
-        const previous=state.idempotency?.[input.key];
-        const {id}=reserve(state,{...input,gatewayNumber:(input.gatewayNumber+i)%100000000000000});
-        if (previous) {
-          const prior=await this.get('checkoutV2/orders/'+id);
-          if (!prior || prior.account!==input.account) throw Object.assign(new Error('Order unavailable'),{status:409});
-          return {order:prior,created:false};
-        }
-        const order=state.orders[id];
-        const changes=[['idempotency',input.key,0,{...state.idempotency[input.key],createdAt:input.now}],
-          ['orders',id,0,order],['gatewayOrders',order.gatewayReference,0,id]];
-        if (site) changes.push(site.slice(0,3));
-        if (await commit(changes)) return {order,created:true};
-      }
-      throw unavailable();
+    async runProjectionWorker() {
+      const path = 'checkoutV2/slots/projection-worker';
+      const owner = randomUUID();
+      const lease = await transaction(path, current => {
+        if (current?.until > Date.now()) return;
+        return { owner, until: Date.now() + 65000 };
+      });
+      if (!lease.changed) return { pending: true };
+      try { return await drainProjections(); }
+      finally { await transaction(path, current => (current?.owner === owner ? { until: 0 } : undefined)); }
     },
     async maintain() {
-      await ready();
-      const report={processed:0,deferred:0};
-      const deadline=performance.now()+11000;
-      do {
-        const rows=await call('dirty');
-        if (!rows.length) break;
-        const part=await flush(rows,call,projectRow);
-        report.processed+=part.processed;
-        report.deferred+=part.deferred;
-        if (part.deferred || rows.length<100) break;
-      } while(performance.now()<deadline);
+      const report=await drainProjections();
       await call('prune');
       background(heartbeat('maintenance',report));
       return report;

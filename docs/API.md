@@ -48,6 +48,8 @@ New storefront integrations should send all three customer fields. Existing call
 
 A successful create returns HTTP 201. A retry using the same idempotency key and the same normalized input returns HTTP 200 and the original order. Changing the amount, reference, customer details or return destination for a previously used key returns HTTP 409. Create a new attempt with a new key if the old link expired.
 
+For a connection error, timeout or transient `502`, `503` or `504`, replay the same submission with limited retries, increasing delay and jitter. Honor `Retry-After` when present. Save the `X-Gateway-Request-Id` and `X-Vercel-Id` response headers when investigating a failure.
+
 Example response
 
 ```json
@@ -122,7 +124,7 @@ Closing removes the QR from gateway checkout responses. A customer must not be i
 
 ## Public checkout
 
-`POST /api/gateway?action=checkout` accepts JSON `{"id":"<order ID>","token":"<token from checkoutUrl>"}`. The hosted page calls this endpoint automatically and refreshes order status. It returns payment and QR fields without customer contact data. A checkout token grants access to the payment display for that order. Share it only as part of the customer's checkout link.
+`POST /api/gateway?action=checkout` accepts JSON `{"id":"<order ID>","token":"<token from checkoutUrl>"}`. The hosted page checks on open, once after 30 seconds while unresolved, and once at QR expiry if it is still pending. Customers can also check manually. It returns payment and QR fields without customer contact data. A checkout token grants access to the payment display for that order. Share it only as part of the customer's checkout link.
 
 ## Signed webhooks
 
@@ -198,7 +200,7 @@ Common errors return JSON containing `error`.
 | 413 | Request body exceeds the API limit |
 | 500 | Unexpected gateway or database error |
 | 502 | One of the maintenance tasks failed |
-| 503 | Gateway is disabled, configuration is incomplete, or Firebase is busy. Retry with the same idempotency key. |
+| 503 | Gateway is disabled, setup is incomplete, or the gateway or payment database is temporarily unavailable. For a transient failure, retry with the same idempotency key. |
 
 ## Firebase data
 

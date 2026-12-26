@@ -41,12 +41,10 @@ export function siteUpdate(data) {
   return { id: data.id, operation: data.operation, ...(hook && data.revision && { revision: data.revision }) };
 }
 
-export function siteReturnUrl(value, site) {
+export function siteReturnUrl(value, siteId) {
   if (value === undefined || value === '') return null;
-  if (!site) throw problem(400, 'Choose a registered website to set a return URL');
-  const url = httpsAddress(value);
-  if (url.origin !== site.origin) throw problem(400, 'Return URL must use the registered website origin');
-  return url.href;
+  if (!siteId) throw problem(400, 'Choose a registered website to set a return URL');
+  return httpsAddress(value).href;
 }
 
 export function siteView({ id, name, origin, active, hook }) {

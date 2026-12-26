@@ -58,34 +58,51 @@ function initialize(state) {
   return state;
 }
 
+function checkReservationSite(input, site) {
+  if (input.siteId && (!site?.active || (input.siteKeyHash && site.keyHash !== input.siteKeyHash))) {
+    if (input.source === 'dashboard') throw problem(400, 'Choose an active website');
+    throw problem(401, 'Website is unavailable or its key changed');
+  }
+  if (input.returnOrigin && input.returnOrigin !== site?.origin) {
+    throw problem(400, 'Return URL must use the registered website origin');
+  }
+}
+
+function gatewayReference(number) {
+  return 'GWP' + String(number).padStart(14, '0');
+}
+
+function pendingOrder(input, reference, site) {
+  const expiresAt = input.now + CHECKOUT_WINDOW;
+  return {
+    id: input.id, reference: input.reference, requestedPaise: input.amount, payablePaise: input.amount,
+    createdAt: input.now, expiresAt, matchUntil: expiresAt,
+    status: 'pending', account: input.account, source: input.source ?? 'api',
+    gatewayReference: reference,
+    ...(input.siteId && { siteId: input.siteId }),
+    ...(site && { siteName: site.name }),
+    ...(input.returnUrl && { returnUrl: input.returnUrl }),
+    ...(input.customer && { customer: input.customer })
+  };
+}
+
 export function reserve(state, input) {
   state = initialize(state);
   const site = input.siteId && state.sites[input.siteId];
-  if (input.siteId && (!site?.active || (input.siteKeyHash && site.keyHash !== input.siteKeyHash))) {
-    throw problem(401, 'Website is unavailable or its key changed');
-  }
+  checkReservationSite(input, site);
   const previous = state.idempotency[input.key];
   if (previous) {
     if (previous.fingerprint !== input.fingerprint) throw problem(409, 'Idempotency key already used with different input');
     return { state, id: previous.id, created: false };
   }
-  const expiresAt = input.now + CHECKOUT_WINDOW;
   let number = input.gatewayNumber ?? randomInt(GATEWAY_REFERENCE_SPACE);
-  let gatewayReference;
+  let reference;
   do {
-    gatewayReference = 'GWP' + String(number).padStart(14, '0');
+    reference = gatewayReference(number);
     number = (number + 1) % GATEWAY_REFERENCE_SPACE;
-  } while (state.gatewayOrders[gatewayReference]);
-  state.gatewayOrders[gatewayReference] = input.id;
-  state.orders[input.id] = {
-    id: input.id, reference: input.reference, requestedPaise: input.amount, payablePaise: input.amount,
-    createdAt: input.now, expiresAt, matchUntil: expiresAt,
-    status: 'pending', account: input.account, source: input.source ?? 'api',
-    gatewayReference,
-    ...(site && { siteId: site.id, siteName: site.name }),
-    ...(input.returnUrl && { returnUrl: input.returnUrl }),
-    ...(input.customer && { customer: input.customer })
-  };
+  } while (state.gatewayOrders[reference]);
+  state.gatewayOrders[reference] = input.id;
+  state.orders[input.id] = pendingOrder(input, reference, site);
   state.idempotency[input.key] = { id: input.id, fingerprint: input.fingerprint };
   return { state, id: input.id, created: true };
 }
@@ -94,17 +111,38 @@ export function reserve(state, input) {
 // This bound is per function instance, not a project-wide Firebase quota.
 const waiting = [];
 let active = 0;
-async function admitReservation(db, input) {
+function reservationBusy() {
+  return Object.assign(problem(503, 'Gateway busy. Retry with the same key.'), { reason: 'reservation_capacity', retryAfter: 1 });
+}
+
+async function admitReservation(db, input, timings) {
   const queuedAt = performance.now();
-  if (active >= 48) {
-    if (waiting.length >= 1800) throw problem(503, 'Gateway busy. Retry with the same key.');
-    await new Promise(resolve => waiting.push(resolve));
-  } else active++;
   try {
-    if (performance.now() - queuedAt > 27000) throw problem(503, 'Gateway busy. Retry with the same key.');
-    if (db.reserveAtomic) return await db.reserveAtomic(input, reserve);
+    if (active < 48) active++;
+    else {
+      if (waiting.length >= (db.reserveAtomic ? 1024 : 1800)) throw reservationBusy();
+      await new Promise((resolve, reject) => {
+        const grant = () => { clearTimeout(timer); resolve(); };
+        const timer = setTimeout(() => {
+          waiting.splice(waiting.indexOf(grant), 1);
+          reject(reservationBusy());
+        }, db.reserveAtomic ? 8000 : 27000);
+        waiting.push(grant);
+      });
+    }
+  } finally {
+    if (timings) timings.queueMs = Math.round(performance.now() - queuedAt);
+  }
+  const started = performance.now();
+  try {
+    if (db.reserveAtomic) {
+      const order = pendingOrder(input, gatewayReference(input.gatewayNumber));
+      const { key, fingerprint, siteKeyHash, returnOrigin } = input;
+      return await db.reserveAtomic({ key, fingerprint, siteKeyHash, returnOrigin, order }, timings);
+    }
     return await createReservation(db, input);
   } finally {
+    if (timings) timings.reservationMs = Math.round(performance.now() - started);
     if (waiting.length) waiting.shift()();
     else active--;
   }
@@ -115,6 +153,8 @@ async function admitReservation(db, input) {
 // no QR or payment is visible until the key and GWP mapping both exist.
 async function createReservation(db, input) {
   const { key, fingerprint, id, gatewayNumber, now, siteId, account } = input;
+  const site = siteId && await db.get(ROOT + '/sites/' + siteId);
+  checkReservationSite(input, site);
   const path = ROOT + '/idempotency/' + key;
   const claim = await db.insert(path, { id, fingerprint, gatewayNumber, createdAt: now, account });
   const plan = claim.value;
@@ -129,7 +169,6 @@ async function createReservation(db, input) {
     if (!Number.isSafeInteger(plan.gatewayNumber) || !Number.isSafeInteger(plan.createdAt) ||
         now - plan.createdAt > UNPAID_RETENTION) throw problem(409, 'Order unavailable');
   }
-  const site = siteId && await db.get(ROOT + '/sites/' + siteId);
   const scratch = { sites: siteId ? { [siteId]: site } : {} };
   for (let i = 0; i < 32; i++) {
     const candidate = { ...input, id: plan.id, gatewayNumber: (plan.gatewayNumber + i) % GATEWAY_REFERENCE_SPACE, now: plan.createdAt };
@@ -148,16 +187,17 @@ async function createReservation(db, input) {
 
 export function paymentStore(settings, db = distributed() ? supabaseStore() : { get, insert, transaction }) {
   return {
-    async create(input) {
+    async create(input, timings) {
       const identity = [input.amount, input.reference];
       if (input.customer) identity.push(input.customer);
       if (input.returnUrl) identity.push(input.returnUrl);
       const candidate = {
         ...input, id: randomUUID(), account: settings.account,
+        returnOrigin: input.returnUrl ? new URL(input.returnUrl).origin : undefined,
         fingerprint: digest(JSON.stringify(identity)),
         key: digest(input.key), gatewayNumber: randomInt(GATEWAY_REFERENCE_SPACE)
       };
-      return admitReservation(db, candidate);
+      return admitReservation(db, candidate, timings);
     },
     get(id) { return db.get(ROOT + '/orders/' + id); },
     site(id) { return db.get(ROOT + '/sites/' + id); },

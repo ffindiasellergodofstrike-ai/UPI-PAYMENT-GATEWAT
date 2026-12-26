@@ -14,6 +14,7 @@ if (process.env.VERCEL_ENV === 'production') {
 if (process.env.VERCEL_ENV === 'production') {
   const {rpc}=await import('../server/storage.mjs');
   const {paymentStore}=await import('../server/payments.mjs');
+  if (!(await rpc('reserve',{check:true})).ready) throw Error('Apply the atomic reservation migration before deploying.');
   const entries=await rpc('page',{bucket:'orders'});
   const sample=entries.find(([,,,order])=>order.gatewayReference);
   if (sample) {

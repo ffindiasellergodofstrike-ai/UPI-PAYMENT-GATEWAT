@@ -15,6 +15,10 @@
       "maxDuration": 60,
       "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "payment-webhook-retries" }]
     },
+    "api/storage-projection.js": {
+      "maxDuration": 60,
+      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "gateway-storage-projections" }]
+    },
     "api/maintenance.js": {
       "maxDuration": 60
     }

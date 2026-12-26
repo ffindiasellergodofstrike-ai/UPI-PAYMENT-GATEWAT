@@ -20,8 +20,21 @@ export async function scheduleRetry(id, event, publish = send, now = Date.now())
   if (!event || event.deliveredAt || event.failedAt) return;
   const delaySeconds = Math.max(1, Math.ceil((event.nextAt - now) / 1000));
   await publish('payment-webhook-retries', { id }, {
-    delaySeconds, retentionSeconds: delaySeconds + 3600, idempotencyKey: id + '-' + event.attempts
+    delaySeconds, retentionSeconds: Math.max(86400, delaySeconds + 3600), idempotencyKey: id + '-' + event.attempts
   });
+}
+
+export async function queueVerifiedEvents(ids, store, settings, publish = send, deliver = sendEvent) {
+  await Promise.all(ids.map(async id => {
+    try {
+      await publish('payment-webhook-retries', { id }, { retentionSeconds: 86400, idempotencyKey: id + '-0' });
+    } catch {
+      // Confirmation and its event already committed. If publishing is down,
+      // try delivery immediately and keep the event available for maintenance.
+      try { await deliver(store, settings, id); }
+      catch { console.error('Webhook delivery deferred to maintenance'); }
+    }
+  }));
 }
 
 export async function sendEvent(store, settings, id, now = Date.now(), fetcher = fetch,
@@ -32,7 +45,7 @@ export async function sendEvent(store, settings, id, now = Date.now(), fetcher =
         event.nextAt > now || event.leaseUntil > now) return;
     return { ...event, attempts: event.attempts + 1, leaseUntil: now + LEASE };
   });
-  if (!claim.changed) return;
+  if (!claim.changed) return claim;
   const event = claim.value;
 
   const timestamp = String(Math.floor(now / 1000));
@@ -86,6 +99,16 @@ export async function sendEvent(store, settings, id, now = Date.now(), fetcher =
     catch { console.error('Webhook retry scheduling failed; retained for maintenance'); }
   }
   return result;
+}
+
+export async function sendQueuedEvent(store, settings, id, now = Date.now(), fetcher = fetch) {
+  const result = await sendEvent(store, settings, id, now, fetcher, null);
+  const event = result?.value;
+  if (!event || event.deliveredAt || event.failedAt || !routable(event, settings)) return;
+  // Reuse the same durable queue message after a failed delivery or an
+  // interrupted worker still holding the outbox lease.
+  const retryAfter = Math.max(1, Math.ceil((Math.max(event.nextAt, event.leaseUntil || 0) - now) / 1000));
+  throw Object.assign(new Error('Webhook delivery pending'), { retryAfter });
 }
 
 export async function retryEvents(store, settings, now = Date.now(), fetcher = fetch) {
