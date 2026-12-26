@@ -91,7 +91,7 @@ export async function sendEvent(store, settings, id, now = Date.now(), fetcher =
 export async function retryEvents(store, settings, now = Date.now(), fetcher = fetch) {
   const started = performance.now();
   const deadline = started + 20_000;
-  const events = await store.outbox();
+  const events = store.dueEvents ? await store.dueEvents(now) : await store.outbox();
   const due = Object.entries(events || {}).filter(([, e]) =>
     e.body.type === 'payment.succeeded' && routable(e, settings) &&
     !e.deliveredAt && !e.failedAt && e.nextAt <= now && !(e.leaseUntil > now)

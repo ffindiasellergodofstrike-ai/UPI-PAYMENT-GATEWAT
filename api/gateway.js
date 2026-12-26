@@ -1,6 +1,6 @@
+import { storageHealth } from '../server/storage.mjs';
 import { waitUntil } from '@vercel/functions';
-import { scheduleBackups, runBackup } from '../server/backups.mjs';
-import { dueStage } from '../server/backup-time.mjs';
+import { scheduleBackups, enqueueSync } from '../server/backups.mjs';
 import { openHook, sealHook } from '../server/site-hooks.mjs';
 import { randomBytes } from 'node:crypto';
 import { qrDataUrl } from '../server/qr.mjs';
@@ -98,13 +98,18 @@ function readAndroid(req, data, now) {
   };
 }
 
-export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent, dbConfigured, readSettings, scheduleBackups, runBackup }) {
+export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent, dbConfigured, readSettings, scheduleBackups, enqueueSync }) {
   return async function handler(req, res) {
     res.setHeader('cache-control', 'no-store');
     const send = (code, data) => res.status(code).json(data);
     const action = req.query.action;
     const dashboard = dashboardActions.includes(action);
     try {
+      if (action === 'storage-check' && req.method === 'POST') {
+        requireBearer(req, 'GATEWAY_ADMIN_KEY');
+        const report = await storageHealth();
+        return send(report.supabase && report.distinct ? 200 : 503,report);
+      }
       if (action === 'health' && req.method === 'GET') return send(200, { ok: true, paymentsEnabled: process.env.GATEWAY_V2_ENABLED === 'true' });
       if (!dashboard && !['create', 'status', 'verify', 'checkout', 'android', 'gmail-push', 'confirm', 'fail', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');
       const read = ['dashboard-site-read', 'cron', 'status', 'dashboard-orders', 'dashboard-alerts', 'dashboard-gmail'].includes(action);
@@ -199,15 +204,11 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         try { await deps.sendEvent(store, settings, id, Date.now()); }
         catch { console.error('Webhook attempt interrupted; retained for retry'); }
       };
-      const scanGmail = () => deps.pollGmail(store, now, undefined, ids => Promise.all(ids.map(deliver)));
-
-      // Queue and status requests compete for the same two durable claims.
-      const checkBackup = order => {
-        const stage = dueStage(order, now);
-        if (stage && !order.backups?.[stage] && gmailAutoConfirm && deps.runBackup) {
-          waitUntil(deps.runBackup(store, settings, order.id, stage, now)
-            .catch(() => console.error('Gmail status backup failed')));
-        }
+      const scanGmail = async key => {
+        if (!deps.enqueueSync) return deps.pollGmail(store, now, undefined, ids => Promise.all(ids.map(deliver)));
+        try { await deps.enqueueSync(key); }
+        catch { throw problem(503, 'Gmail queue unavailable. Retry delivery.'); }
+        return { enabled: true, queued: true };
       };
 
       if (action === 'dashboard-recheck') {
@@ -220,7 +221,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         requireBearer(req, 'CRON_SECRET');
         if (!enabled) return send(200, { maintenance: 'skipped while payments are disabled' });
         const results = await Promise.allSettled([
-          gmailAutoConfirm ? scanGmail() : { enabled: false }, deps.retryEvents(store, settings, now),
+          gmailAutoConfirm ? scanGmail('maintenance-' + now) : { enabled: false }, deps.retryEvents(store, settings, now),
           gmailAutoConfirm && process.env.GMAIL_PUBSUB_TOPIC ? (deps.watchGmail ?? watchGmail)() : { enabled: false }
         ]);
         const [gmail, webhooks, watch] = results;
@@ -231,8 +232,8 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         });
       }
       if (action === 'gmail-push') {
-        await (deps.requireGmailPush ?? requireGmailPush)(req, payload(req));
-        await scanGmail();
+        const history = await (deps.requireGmailPush ?? requireGmailPush)(req, payload(req));
+        await scanGmail('push-' + history);
         return send(200, { received: true });
       }
       if (action === 'verify') {
@@ -249,7 +250,6 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       }
       if (action === 'status') {
         const order = await merchantOrder(req, store, req.query.id);
-        checkBackup(order);
         if (req.query.qr === '1' && (order.siteId || order.source === 'garena-shop')) return send(200, await paymentInstructions(order, settings));
         if (order.source === 'garena-shop') return send(200, view(order, now));
         return send(200, merchantView(order, now));
@@ -266,7 +266,6 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
           throw problem(401, 'Invalid checkout token');
         }
         const order = await getOrder(store, data.id);
-        checkBackup(order);
         return send(200, { ...await paymentInstructions(order, settings),
           merchantName: order.account === settings.account ? settings.name : null,
           ...(order.siteName && { siteName: order.siteName }), ...(order.returnUrl && { returnUrl: order.returnUrl }) });
