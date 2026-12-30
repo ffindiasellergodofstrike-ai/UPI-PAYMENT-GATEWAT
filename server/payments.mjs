@@ -5,7 +5,7 @@ import { get, insert, transaction } from './database.mjs';
 const ROOT = 'checkoutV2';
 const DAY = 86_400_000;
 const CHECKOUT_WINDOW = 5 * 60_000;
-const UNPAID_RETENTION = 7 * DAY;
+const RESERVATION_RECOVERY_WINDOW = 7 * DAY;
 const GATEWAY_REFERENCE_SPACE = 100_000_000_000_000;
 export const gatewayReferencePattern = /^GWP\d{14}$/;
 export const digest = value => createHash('sha256').update(value).digest('hex');
@@ -167,7 +167,7 @@ async function createReservation(db, input) {
     if (prior) return { order: prior, created: false };
     // Never reconstruct a deleted or legacy order from an incomplete index.
     if (!Number.isSafeInteger(plan.gatewayNumber) || !Number.isSafeInteger(plan.createdAt) ||
-        now - plan.createdAt > UNPAID_RETENTION) throw problem(409, 'Order unavailable');
+        now - plan.createdAt > RESERVATION_RECOVERY_WINDOW) throw problem(409, 'Order unavailable');
   }
   const scratch = { sites: siteId ? { [siteId]: site } : {} };
   for (let i = 0; i < 32; i++) {
@@ -333,33 +333,9 @@ export function paymentStore(settings, db = distributed() ? supabaseStore() : { 
       });
       return result.value.orders[id];
     },
-    async maintain(now = Date.now()) {
-      if (db.maintain) return db.maintain();
-      return db.transaction(ROOT, existing => {
-        if (!existing) return;
-        const state = initialize(existing);
-        let changed = false;
-        const remove = (collection, predicate) => {
-          for (const [key, value] of Object.entries(collection)) {
-            if (!predicate(value)) continue;
-            delete collection[key];
-            changed = true;
-          }
-        };
-        remove(state.alerts, event => event.at < now - 2 * DAY);
-        remove(state.slots, slot => slot.releaseAt <= now); // Legacy QR reservations only
-        remove(state.outbox, event => (event.deliveredAt || event.failedAt || Infinity) < now - 30 * DAY);
-        const protectedOrders = new Set(Object.values(state.outbox).map(event => event.body.payment.id));
-        remove(state.orders, order =>
-          (order.status === 'pending' || order.status === 'failed') &&
-          Math.max(matchUntil(order), order.failedAt ?? 0) < now - UNPAID_RETENTION &&
-          !protectedOrders.has(order.id));
-        // A reservation may be between claiming the key and committing its order.
-        remove(state.idempotency, request => !state.orders[request.id] &&
-          (!request.createdAt || request.createdAt < now - UNPAID_RETENTION));
-        // Keep payment and gateway reference records to prevent reuse after order retention.
-        return changed ? state : undefined;
-      });
+    async maintain() {
+      // Projections may need a retry. Expiry is a payment rule, never a deletion trigger.
+      return db.maintain?.();
     },
     outbox() { return db.get(ROOT + '/outbox'); },
     event(id, update) { return db.transaction(ROOT + '/outbox/' + id, update); }

@@ -19,6 +19,10 @@
       "maxDuration": 60,
       "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "gateway-storage-projections" }]
     },
+    "api/report-worker.js": {
+      "maxDuration": 60,
+      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "daily-reports" }]
+    },
     "api/archive.js": { "maxDuration": 60 },
     "api/maintenance.js": {
       "maxDuration": 60

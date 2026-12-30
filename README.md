@@ -22,7 +22,7 @@ Use **Payments → Export data** to download Excel, CSV or a plain-text report. 
 
 Choose the last 7 days, 10 days, 1 month, 3 months, custom dates or all available dates. The dates include both endpoints and use order creation time in IST. Exports cover every matching page and start with the current search and status filters. Only retained records are available. Keep these files private as they may contain personal data.
 
-New QR codes and UPI buttons expire five minutes after order creation. A delayed alert can still confirm the original order when its payment time qualifies. Maintenance deletes unpaid expired and manually closed orders after seven days. Successful orders and historical verification evidence are retained.
+New QR codes and UPI buttons expire five minutes after order creation. A delayed alert can still confirm the original order when its payment time qualifies. Orders, including expired and closed orders, remain searchable. Daily reports preserve the original records and verification evidence.
 
 ## Storefront integration
 

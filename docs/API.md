@@ -208,7 +208,7 @@ The Production server stores the authoritative order in Supabase. The record inc
 
 Firebase copies are private background projections. Use the authenticated API for current merchant status. Customer information is available in authenticated merchant responses and excluded from the QR, public checkout and webhook body.
 
-Successful orders and historical orders with unresolved verification evidence remain in the database. Scheduled cleanup removes unpaid expired and failed orders after their seven-day retention window.
+Payment history, including expired and failed orders, remains available for authenticated lookup. Scheduled exports retain the source records.
 
 ## Garena Shop
 

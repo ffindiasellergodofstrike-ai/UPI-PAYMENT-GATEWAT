@@ -1005,7 +1005,7 @@ test('merchant dashboard uses a private session, creates a QR, and verifies a ma
   assert.match(logout.headers['set-cookie'], /Max-Age=0/);
 });
 
-test('maintenance deletes old unpaid orders and keeps historical evidence without exposing a detected status', async () => {
+test('maintenance retains orders, lookup keys and evidence even after expiry', async () => {
   const db = memoryDatabase();
   const store = paymentStore(config, db);
   const oldTime = now - 12 * 86_400_000;
@@ -1022,10 +1022,15 @@ test('maintenance deletes old unpaid orders and keeps historical evidence withou
     await store.event(id, () => ({ ...event, deliveredAt: oldTime + 180_000 }));
   }
   await store.maintain(now);
-  assert.equal(await store.get(expired.id), null);
-  assert.equal(await store.get(failed.id), null);
+  assert.equal(view(await store.get(expired.id), now).status, 'expired');
+  assert.equal((await store.get(failed.id)).status, 'failed');
   assert.equal((await store.get(pending.id)).status, 'pending');
   await store.maintain(late);
+  for (const order of [expired, failed, succeeded, detected, pending]) {
+    assert.equal((await store.getByGatewayReference(order.gatewayReference)).id, order.id);
+  }
+  assert.equal((await store.create(orderInput('expired', late))).order.id, expired.id);
+  assert.ok(Object.keys(await store.outbox()).length > 0);
   assert.equal((await store.get(succeeded.id)).status, 'succeeded');
   assert.equal((await store.get(detected.id)).status, 'detected');
   assert.equal(view(await store.get(detected.id), late).status, 'expired');

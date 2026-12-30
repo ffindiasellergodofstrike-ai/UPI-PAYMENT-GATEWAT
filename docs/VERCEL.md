@@ -71,7 +71,7 @@ In Supabase mode the indexed rows hold the authoritative order, customer metadat
 
 Apply the atomic checkout reservation migration before deploying an updated gateway. The build checks that the new reservation RPC is available and the ledger is ready. It reuses the existing tables and keys, so rollback to the previous application does not require a data migration. For checkout incidents, filter Vercel logs for `gateway.create`. The structured entries have request IDs, queue wait, reservation time, QR CPU time and classified errors. Set `GATEWAY_TRACE_CREATES=true` on an isolated preview to log every create.
 
-Firebase 1 holds pending and failed copies, Firebase 2 receives successful order details, Firebase 3 receives webhook delivery metadata and Firebase 4 stores the latest Gmail and maintenance health. Copies use separate paths under `upigateway` and revision checks. A success overwrites the pending copy with an archive marker only after the success copy is saved. Keep the `gateway-storage-projections` trigger enabled to drain dirty rows in batches. A failed projection remains dirty until a retry succeeds. Daily maintenance also drains dirty rows and prunes old alerts, completed outbox events and synced unpaid orders. Monitor dirty backlog, retained indexes, customer history, Firebase storage and traffic. The paid history and projections require a retention and archival policy before sustained use.
+Firebase 1 holds pending and failed copies, Firebase 2 receives successful order details, Firebase 3 receives webhook delivery metadata and Firebase 4 stores the latest Gmail and maintenance health. Copies use separate paths under `upigateway` and revision checks. A success overwrites the pending copy with an archive marker only after the success copy is saved. Keep the `gateway-storage-projections` trigger enabled to drain dirty rows in batches. A failed projection remains dirty until a retry succeeds. Daily maintenance drains dirty rows and keeps order history, alerts and delivery records. Monitor dirty backlog, retained indexes, customer history, Firebase storage and traffic. The paid history and projections require a retention and archival policy before sustained use.
 
 ### Separate cutover
 
@@ -89,26 +89,22 @@ The local queue allows 48 active reservations and at most 1,600 waiting for 11 s
 It is not a global capacity guarantee. Keep the same Idempotency-Key and body
 when retrying a lost response or a transient 502/503. Respect Retry-After.
 
-### Nightly archive
+### Daily private reports and retention
 
-Apply 20261226132100_archive.sql after the ledger migration. This disables the old
-prune command. The archive route requires CRON_SECRET and Supabase storage.
-Configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Production and redeploy.
-Start the bot from the intended private Telegram account first. The workbook
-includes personal details. Never use a shared or group chat.
+The gateway keeps payment history searchable after QR expiry and after export.
+Apply `20261230140000_preserve_order_history.sql` after the older migrations to
+disable the former database deletion function for old deployments as well.
+The current app never calls it. The migration preserves existing records and
+does not reconstruct data already removed. Keep old workbooks private.
 
-Vercel runs /api/archive at 20:30 UTC (02:00 IST, subject to scheduler jitter).
-The old maintenance schedule remains separate. No action is required on the phone.
-Each run takes up to 3,000 oldest eligible records in one XLSX. The clock starts
-at success, failure or expiry. Review holds, unsynced projections, open hooks
-and hooks completed less than 72 hours ago stay online. Telegram must return
-the target private chat, document name, size, file ID and message ID.
-A timeout may cause a duplicate workbook on the next run, never deletion without
-a receipt. An interrupted Firebase purge resumes from the committed ID list.
-The original checkoutV2 snapshot loses corresponding records too. Never use it
-for a live rollback. Site credentials, mailbox state and payment reference
-claims stay intact. Archived orders disappear from API lookups and dashboard
-totals. Telegram Excel is a report, not a full restore image.
-If logs show a failed archive, check Telegram availability and inspect only
-the lease deadline, completion timestamp and pending count in archive_job.
-Never clear pending manually.
+At 02:00 IST (subject to cron jitter), the authenticated `/api/archive` job
+queues daily reports. Keep the `daily-reports` consumer enabled. The first run
+covers retained orders through the previous IST day. Subsequent runs pick up
+new orders and changes such as late confirmations. Each worker processes up
+to 2,500 source orders and queues a continuation when needed. The progress
+record is separate for each destination. Workers retry failures independently.
+
+For existing Telegram backups, keep `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`
+in Production. Send only to a private chat. The worker verifies the private
+destination, filename, size and receipt before saving progress. A lost reply
+may cause a repeat delivery. No report can mark an order as paid or erase it.

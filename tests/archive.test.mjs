@@ -1,56 +1,78 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { archive,deliver,eraseCopies } from '../server/archive.mjs';
+import { archive, deliver } from '../server/archive.mjs';
+import { dailyExport } from '../server/daily-export.mjs';
 
-const env={TELEGRAM_CHAT_ID:'12345',TELEGRAM_BOT_TOKEN:'123:'+'z'.repeat(35)};
-const order={id:'example',reference:'demo',status:'pending',createdAt:1,expiresAt:2,source:'api',
+const env = { TELEGRAM_CHAT_ID:'12345', TELEGRAM_BOT_TOKEN:'123:'+'z'.repeat(35) };
+const today = Date.parse('2026-12-30T00:00:00+05:30');
+const order = {id:'example',reference:'demo',status:'pending',createdAt:today-400000,expiresAt:today-100000,source:'api',
   requestedPaise:100,payablePaise:100,customer:{name:'Test',email:'test@example.org',mobile:'+919999999999'}};
 
-test('missing config, failed send, wrong destination and incomplete file cannot trigger deletion',async()=>{
-  for (const mode of ['missing','failed','wrong','partial','ok']) {
-    const steps=[];
-    const call=async(op,{phase,manifest,messageId})=>{
-      steps.push(phase);
-      if (phase==='start') return {};
-      if (phase==='select') return [order];
-      if (phase==='sent') {
-        assert.deepEqual(manifest,['example']);
-        assert.equal(messageId,42);
-        return [['orders','example']];
-      }
-    };
-    const send=async(file,chat,token)=>deliver(file,chat,token,async(url,opts)=>{
-      steps.push('upload');
-      const doc=opts.body.get('document');
+function fixture(orders = [order]) {
+  const cursors = new Map();
+  const deps = {
+    clock: () => today + 7200000,
+    transact: async (path, fn) => {
+      assert.match(path, /^checkoutV2\/slots\/export-/);
+      const value = fn(cursors.get(path));
+      if (value !== undefined) cursors.set(path, value);
+      return { changed:value !== undefined, value:cursors.get(path) };
+    },
+    read: async (op, args) => {
+      assert.equal(op, 'page');
+      assert.equal(args.bucket, 'orders');
+      return orders.filter(o => o.id > args.after).slice(0,250).map(o => ['orders',o.id,1,o]);
+    }
+  };
+  return { cursors, deps };
+}
+
+test('private workbook receipt advances the report only, failure retries the same orders', async () => {
+  const { deps, cursors } = fixture();
+  let sent = 0;
+  for (const mode of ['missing','failed','wrong','partial','ok','replay']) {
+    const send = (file,chat,token) => deliver(file,chat,token,async (_url,opts) => {
+      sent++;
+      const doc = opts.body.get('document');
       assert.equal(file.data.subarray(0,2).toString(),'PK');
+      assert.match(file.name,/^Gateway_2026-12-29_/);
       return Response.json({ok:mode!=='failed',result:{message_id:42,chat:{type:'private',id:mode==='wrong'?333:12345},
         document:{file_id:'telegram',file_name:doc.name,file_size:mode==='partial'?1:doc.size}}});
     });
-    const job=archive({env:mode==='missing'?{}:env,call,send,erase:async()=>steps.push('erase')});
-    if (mode==='ok') {
-      await job;
-      assert.deepEqual(steps,['start','select','upload','sent','erase','ack','release']);
-    } else {
-      if (mode==='missing') await job; else await assert.rejects(job);
-      assert.ok(!steps.includes('sent')&&!steps.includes('erase'));
-    }
+    const job = archive({env:mode==='missing'?{}:env,send,...deps});
+    if (['failed','wrong','partial'].includes(mode)) {
+      await assert.rejects(job);
+      assert.equal([...cursors.values()][0].completed,0);
+    } else await job;
   }
+  assert.equal(sent,4);
+  assert.deepEqual([...cursors.values()],[{completed:today}]);
 });
 
-test('resume only receipted Firebase deletions, including frozen paths, before exporting again',async()=>{
-  const pending=[['orders','a'],['gatewayOrders','GWP1'],['outbox','event'],['idempotency','key']];
-  const paths={};
-  const call=async(op,{phase})=>phase==='start'?{pending}:phase==='select'?[]:true;
-  await archive({call,env,erase:rows=>eraseCopies(rows,async(path,{index,method,data})=>{
-    assert.equal(method,'PATCH');
-    paths[index]=data;
-  })});
-  assert.deepEqual(paths[1],{'pending/a':null,'checkoutV2/orders/a':null,'checkoutV2/outbox/event':null,
-    'checkoutV2/idempotency/key':null,'checkoutV2/gatewayOrders/GWP1':null});
-  assert.deepEqual(paths[2],{'success/a':null});
-  assert.deepEqual(paths[3],{'delivery/event':null});
-  const steps=[];
-  await assert.rejects(archive({env,call:async(op,args)=>{steps.push(args.phase);return call(op,args);},
-    erase:async()=>{throw Error('offline');}}));
-  assert.deepEqual(steps,['start','release']);
+test('independent daily cursors catch up, include late confirmations and respect the IST boundary', async () => {
+  const rows = [{...order,id:'a'}, {...order,id:'b',createdAt:today}];
+  const { deps } = fixture(rows);
+  const batches = [];
+  const write = async list => batches.push(list.map(o=>o.id));
+  await dailyExport('first',write,deps);
+  await dailyExport('second',write,deps);
+  await dailyExport('first',write,deps);
+  rows[0].succeededAt = today + 1000;
+  deps.clock = () => today + 86400000;
+  await dailyExport('first',write,deps);
+  assert.deepEqual(batches,[['a'],['a'],['a','b']]);
+});
+
+test('a second worker cannot duplicate the export and pages resume without deleting source rows', async () => {
+  const rows = Array.from({length:2503},(_,i)=>({...order,id:String(10000+i)}));
+  const {deps} = fixture(rows);
+  const seen = [];
+  const write = async list => {
+    const result = await dailyExport('test',write,deps);
+    assert.equal(result.busy,true);
+    seen.push(...list.map(o=>o.id));
+  };
+  assert.deepEqual(await dailyExport('test',write,deps),{count:2500,pending:true});
+  assert.deepEqual(await dailyExport('test',write,deps),{count:3,pending:false});
+  assert.deepEqual(seen,rows.map(o=>o.id));
 });
