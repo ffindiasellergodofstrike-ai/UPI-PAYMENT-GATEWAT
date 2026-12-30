@@ -6,11 +6,15 @@ import { dailyExport } from './daily-export.mjs';
 const scope = 'https://www.googleapis.com/auth/spreadsheets';
 const monthOf = ms => new Date(ms + 19800000).toISOString().slice(0, 7);
 
-function credentials(env) {
+export function reportCredentials(env) {
   // The service identity needs Editor access only on the intended private file.
+  const target = env.GOOGLE_SHEETS_ACCOUNT_EMAIL?.trim().toLowerCase();
+  const prefixes = ['FIREBASE_', 'FIREBASE_2_', 'FIREBASE_3_', 'FIREBASE_4_'];
   const index = env.GOOGLE_SHEETS_ACCOUNT_INDEX?.trim() || '1';
-  if (!/^[1-4]$/.test(index)) throw Error('Invalid report account');
-  const prefix = index === '1' ? 'FIREBASE_' : 'FIREBASE_' + index + '_';
+  const prefix = target
+    ? prefixes.find(p => env[p + 'CLIENT_EMAIL']?.trim().toLowerCase() === target)
+    : /^[1-4]$/.test(index) && prefixes[Number(index)-1];
+  if (!prefix) throw Error('Invalid report account');
   const email = env[prefix + 'CLIENT_EMAIL']?.trim();
   const key = env[prefix + 'PRIVATE_KEY']?.trim().replace(/\\n/g, '\n');
   if (!email || !key) throw Error('Report account missing');
@@ -28,7 +32,15 @@ export function sheetClient(id, auth, fetcher = fetch) {
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined
     });
-    if (!response.ok) throw Error('Report provider returned HTTP ' + response.status);
+    if (!response.ok) {
+      if (response.status === 403) {
+        const data = await response.json().catch(() => null);
+        if (data?.error?.details?.some(d => d?.reason === 'SERVICE_DISABLED')) {
+          throw Error('Report API disabled');
+        }
+      }
+      throw Error('Report provider returned HTTP ' + response.status);
+    }
     return response.json();
   };
 }
@@ -132,6 +144,6 @@ export async function writeSheetOrders(call, orders, now = Date.now()) {
 export async function syncOrders({env = process.env, client, ...deps} = {}) {
   const id = env.GOOGLE_SHEETS_FILE_ID?.trim();
   if (!id) return {configured:false};
-  const call = client || sheetClient(id,credentials(env));
+  const call = client || sheetClient(id,reportCredentials(env));
   return dailyExport('sheets-' + digest(id), orders => writeSheetOrders(call,orders), deps);
 }

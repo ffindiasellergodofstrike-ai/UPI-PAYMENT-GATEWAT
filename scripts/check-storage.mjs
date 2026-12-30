@@ -32,4 +32,14 @@ if (process.env.VERCEL_ENV === 'production') {
     console.log('Gateway indexed lookup verified');
   }
   await import('./check-webhooks.mjs');
+  if (process.env.GOOGLE_SHEETS_FILE_ID && process.env.GOOGLE_SHEETS_IMPORT_COMMIT &&
+      process.env.GOOGLE_SHEETS_IMPORT_COMMIT === process.env.VERCEL_GIT_COMMIT_SHA) {
+    // Optional, bounded first run. Normal reporting uses the scheduled queue.
+    try {
+      const { importHistory } = await import('./import-history.mjs');
+      await importHistory();
+    } catch {
+      console.warn('Private history import deferred');
+    }
+  }
 }

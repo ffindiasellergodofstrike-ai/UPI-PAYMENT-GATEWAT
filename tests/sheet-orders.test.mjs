@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sheetClient, writeSheetOrders, syncOrders } from '../server/sheet-orders.mjs';
+import { sheetClient, writeSheetOrders, syncOrders, reportCredentials } from '../server/sheet-orders.mjs';
+import { importHistory } from '../scripts/import-history.mjs';
 import { scheduleExports } from '../server/report-jobs.mjs';
 import { orderTable } from '../server/dashboard-export.mjs';
 
@@ -14,6 +15,43 @@ const example = {
 const file = 'mockspreadsheetONLY123456789';
 const paid = {...example, status:'succeeded',succeededAt:instant+30000,
   verification:'gmail_notification',confirmedReference:'000000001234'};
+
+test('the shared identity must match exactly, regardless of the default project',()=>{
+  const env = {FIREBASE_CLIENT_EMAIL:'other@example.org',FIREBASE_PRIVATE_KEY:'one',
+    FIREBASE_3_CLIENT_EMAIL:'worker@example.org',FIREBASE_3_PRIVATE_KEY:'three',
+    GOOGLE_SHEETS_ACCOUNT_EMAIL:' worker@example.org '};
+  assert.equal(reportCredentials(env).email,'worker@example.org');
+  assert.equal(reportCredentials(env).key,'three');
+  assert.equal(reportCredentials({...env,GOOGLE_SHEETS_ACCOUNT_EMAIL:''}).key,'one');
+  assert.throws(()=>reportCredentials({...env,GOOGLE_SHEETS_ACCOUNT_EMAIL:'wrong@example.org'}),/Invalid report account/);
+});
+
+test('first run verifies the existing header setting before syncing and logs only counts',async()=>{
+  const logs = [], calls = [];
+  const client = async (path,body) => {
+    calls.push(body);
+    return {sheets:[{properties:{sheetId:12,title:'Orders 2026-12',gridProperties:{frozenRowCount:1}}}]};
+  };
+  await importHistory({client,log:(...args)=>logs.push(args.join(' ')),sync:async opts=>{
+    assert.equal(opts.client,client);
+    return {count:12,pending:true,privateField:'omitted'};
+  }});
+  assert.deepEqual(calls[1].requests[0].updateSheetProperties.properties,{sheetId:12,gridProperties:{frozenRowCount:1}});
+  assert.deepEqual(logs,['Private history write verified','Private history import {"rows":12,"pending":true}']);
+});
+
+test('disabled API and unexpected auth failures never leak response bodies or start an import', async()=>{
+  const logs = [];
+  const denied = sheetClient(file,{getAccessToken:async()=>({token:'test-only'})},async()=>
+    Response.json({error:{details:[{reason:'SERVICE_DISABLED'}],message:'private'}},{status:403}));
+  let calls = 0;
+  for (const client of [denied,async()=>{throw Error('private')}]) {
+    await importHistory({client,log:(...args)=>logs.push(args.join(' ')),sync:async()=>{calls++}});
+  }
+  assert.equal(calls,0);
+  assert.deepEqual(logs,['Private history import deferred Report API disabled',
+    'Private history import deferred Check report configuration']);
+});
 
 function workbook() {
   const tabs = new Map(), writes = [];
