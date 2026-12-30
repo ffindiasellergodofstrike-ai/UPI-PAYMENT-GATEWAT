@@ -20,7 +20,6 @@ if (process.env.VERCEL_ENV === 'production') {
   const {rpc}=await import('../server/storage.mjs');
   const {paymentStore}=await import('../server/payments.mjs');
   if (!(await rpc('reserve',{check:true})).ready) throw Error('Apply the atomic reservation migration before deploying.');
-  console.log('Private backup configuration',process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID ? 'present' : 'paused');
   const checks=await rpc('reserveBatch',[{check:true},{check:true}]);
   if (checks.length!==2 || !checks.every(item=>item.ready)) throw Error('Apply batch reservation migration.');
   const entries=await rpc('page',{bucket:'orders'});
@@ -34,7 +33,7 @@ if (process.env.VERCEL_ENV === 'production') {
   await import('./check-webhooks.mjs');
   if (process.env.GOOGLE_SHEETS_FILE_ID && process.env.GOOGLE_SHEETS_IMPORT_COMMIT &&
       process.env.GOOGLE_SHEETS_IMPORT_COMMIT === process.env.VERCEL_GIT_COMMIT_SHA) {
-    // Optional, bounded first run. Normal reporting uses the scheduled queue.
+    // Explicit full reconciliation for this revision only. The daily job stays independent.
     try {
       const { importHistory } = await import('./import-history.mjs');
       await importHistory();

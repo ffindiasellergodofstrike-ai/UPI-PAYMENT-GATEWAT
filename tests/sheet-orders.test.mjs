@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sheetClient, writeSheetOrders, syncOrders, reportCredentials } from '../server/sheet-orders.mjs';
-import { importHistory } from '../scripts/import-history.mjs';
-import { scheduleExports } from '../server/report-jobs.mjs';
+import { importHistory, reconcileHistory } from '../scripts/import-history.mjs';
+import { scheduleExports, runReport } from '../server/report-jobs.mjs';
 import { orderTable } from '../server/dashboard-export.mjs';
 
 const instant = Date.parse('2026-12-01T00:00:00+05:30');
@@ -34,10 +34,10 @@ test('first run verifies the existing header setting before syncing and logs onl
   };
   await importHistory({client,log:(...args)=>logs.push(args.join(' ')),sync:async opts=>{
     assert.equal(opts.client,client);
-    return {count:12,pending:true,privateField:'omitted'};
+    return {count:12,verified:12,privateField:'omitted'};
   }});
   assert.deepEqual(calls[1].requests[0].updateSheetProperties.properties,{sheetId:12,gridProperties:{frozenRowCount:1}});
-  assert.deepEqual(logs,['Private history write verified','Private history import {"rows":12,"pending":true}']);
+  assert.deepEqual(logs,['Private history write verified','Private history import {"rows":12,"verified":12}']);
 });
 
 test('disabled API and unexpected auth failures never leak response bodies or start an import', async()=>{
@@ -75,6 +75,15 @@ function workbook() {
       const ranges = new URLSearchParams(path.split('?')[1]).getAll('ranges');
       const title = ranges[0].split("'")[1];
       const {rows} = tabs.get(title);
+      if (ranges.length===1) {
+        const [,start,end]=/!A(\d+):P(\d+)/.exec(ranges[0]);
+        const values=rows.slice(Number(start)-1,Number(end)).map(row=>{
+          const copy=row.slice();
+          while (copy.at(-1)==='') copy.pop();
+          return copy;
+        });
+        return {valueRanges:[{values}]};
+      }
       assert.equal(ranges[1], "'" +title+ "'!E2:E");
       return {valueRanges:[{values:[rows[0]]},{values:rows.slice(1).map(r=>[r[4]])}]};
     }
@@ -174,11 +183,90 @@ test('Google permission failure keeps the cursor retryable and private',async()=
   assert.deepEqual(await syncOrders({env:{}}),{configured:false});
 });
 
-test('the two daily workers are independent and queue messages contain no order or account data',async t=>{
+test('only a spreadsheet job is scheduled and retired deliveries are ignored',async t=>{
   const old = process.env.GOOGLE_SHEETS_FILE_ID;
   t.after(()=>{ if(old===undefined) delete process.env.GOOGLE_SHEETS_FILE_ID; else process.env.GOOGLE_SHEETS_FILE_ID=old; });
   process.env.GOOGLE_SHEETS_FILE_ID=file;
   const jobs=[];
   await scheduleExports(async(topic,msg)=>{assert.equal(topic,'daily-reports');jobs.push(msg);});
-  assert.deepEqual(jobs,[{kind:'telegram'},{kind:'sheets'}]);
+  assert.deepEqual(jobs,[{kind:'sheets'}]);
+  const unexpected=async()=>assert.fail('obsolete job published');
+  await runReport({kind:'telegram'},unexpected);
+  delete process.env.GOOGLE_SHEETS_FILE_ID;
+  await scheduleExports(unexpected);
+});
+
+function snapshot(orders) {
+  let state={completed:instant};
+  const db={
+    get:async path=>{
+      assert.equal(path,'checkoutV2/orders');
+      return structuredClone(orders);
+    },
+    transaction:async(path,fn)=>{
+      assert.match(path,/^checkoutV2\/slots\/export-sheets-[0-9a-f]{64}$/);
+      const next=fn(structuredClone(state));
+      if(next!==undefined)state=next;
+      return {changed:next!==undefined,value:state};
+    }
+  };
+  return {db,clock:()=>instant+400000,env:{GOOGLE_SHEETS_FILE_ID:file},state:()=>state};
+}
+
+test('full reconciliation includes today, updates status, preserves unrelated rows and leaves daily progress alone',async()=>{
+  const {call,tabs,writes}=workbook();
+  const earlier={...example,id:'earlier',createdAt:instant-900000,expiresAt:instant-600000};
+  const old={...example,id:'only-in-file'};
+  await writeSheetOrders(call,[earlier,example,old],instant+1);
+  const current={...example,id:'new',createdAt:instant+350000,expiresAt:instant+650000};
+  const orders={earlier,one:paid,new:current};
+  const deps=snapshot(orders);
+  const original=structuredClone(orders);
+  const merge=()=>reconcileHistory({...deps,client:call});
+  const first=await merge();
+  assert.deepEqual([first.count,first.added,first.updated,first.verified,first.preserved,first.writes],[3,1,1,4,1,1]);
+  const dec = tabs.get('Orders 2026-12').rows.slice(1);
+  assert.equal(dec.find(r=>r[4]==='one')[5],'succeeded');
+  assert.equal(dec.find(r=>r[4]==='new')[5],'pending');
+  assert.equal(dec.filter(r=>r[4]==='only-in-file').length,1);
+  assert.equal(writes.at(-1),2);
+  assert.equal((await merge()).writes,0);
+  assert.deepEqual(orders, original);
+  assert.deepEqual(deps.state(),{completed:instant});
+  let daily=[];
+  const read=async()=>Object.entries(orders).map(([key,o])=>['orders',key,1,o]);
+  await syncOrders({...deps,clock:()=>instant+86400000,transact:deps.db.transaction,read,client:async(path,body)=>{
+    if(path==='/values:batchUpdate')daily.push(...body.data.flatMap(d=>d.values));
+    return call(path,body);
+  }});
+  assert.equal(daily.find(r=>r[4]==='new')[5],'expired');
+  assert.equal(tabs.get('Orders 2026-12').rows.length,4);
+});
+
+test('readback catches a wrong value, a concurrent merge is blocked and a retry is safe',async()=>{
+  const {call,tabs}=workbook();
+  const deps=snapshot({one:paid});
+  const client=async(path,body)=>{
+    const response=await call(path,body);
+    if(path==='/values:batchUpdate') {
+      assert.deepEqual(await reconcileHistory({...deps,client:call}),{busy:true});
+      tabs.get('Orders 2026-12').rows[1][7]=999;
+    }
+    return response;
+  };
+  await assert.rejects(reconcileHistory({...deps,client}),/readback mismatch/);
+  assert.deepEqual(deps.state(),{completed:instant});
+  assert.equal((await reconcileHistory({...deps,client:call})).updated,1);
+  assert.equal(tabs.get('Orders 2026-12').rows.length,2);
+});
+
+test('full reconciliation reads beyond a single block and fails closed on duplicated IDs',async()=>{
+  const {call,tabs}=workbook();
+  const orders=Object.fromEntries(Array.from({length:1503},(_,i)=>['key-'+i,{...paid,id:'key-'+i}]));
+  const deps=snapshot(orders);
+  assert.equal((await reconcileHistory({...deps,client:call})).verified,1503);
+  const rows=tabs.get('Orders 2026-12').rows;
+  rows.at(-1)[4]=rows[1][4];
+  await assert.rejects(reconcileHistory({...deps,client:call}),/Invalid report IDs/);
+  assert.deepEqual(deps.state(),{completed:instant});
 });

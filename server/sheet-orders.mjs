@@ -4,7 +4,9 @@ import { orderTable } from './dashboard-export.mjs';
 import { dailyExport } from './daily-export.mjs';
 
 const scope = 'https://www.googleapis.com/auth/spreadsheets';
-const monthOf = ms => new Date(ms + 19800000).toISOString().slice(0, 7);
+export const orderTab = ms => 'Orders ' + new Date(ms + 19800000).toISOString().slice(0, 7);
+export const reportRow = row => row.map((value, i) => i===6 || i===7 ? Number(value) : value ?? '');
+export const reportDestination = id => 'sheets-' + digest(id);
 
 export function reportCredentials(env) {
   // The service identity needs Editor access only on the intended private file.
@@ -100,7 +102,7 @@ async function writeMonth(call, props, title, table) {
     const key = row[4];
     if (!positions.has(key)) positions.set(key,positions.size + 2);
     // RAW string cells preserve phone prefixes, leading zeroes and formula-like text.
-    return { n:positions.get(key), values:row.map((v,i) => i===6 || i===7 ? Number(v) : v) };
+    return { n:positions.get(key), values:reportRow(row) };
   }).sort((a,b) => a.n - b.n);
 
   const extra = positions.size + 1 - tab.gridProperties.rowCount;
@@ -130,7 +132,7 @@ export async function writeSheetOrders(call, orders, now = Date.now()) {
   for (const order of orders) {
     if (!order.id || ids.has(order.id)) throw Error('Duplicate order in export');
     ids.add(order.id);
-    const title = 'Orders ' + monthOf(order.createdAt);
+    const title = orderTab(order.createdAt);
     if (!groups.has(title)) groups.set(title,[]);
     groups.get(title).push(order);
   }
@@ -145,5 +147,5 @@ export async function syncOrders({env = process.env, client, ...deps} = {}) {
   const id = env.GOOGLE_SHEETS_FILE_ID?.trim();
   if (!id) return {configured:false};
   const call = client || sheetClient(id,reportCredentials(env));
-  return dailyExport('sheets-' + digest(id), orders => writeSheetOrders(call,orders), deps);
+  return dailyExport(reportDestination(id), orders => writeSheetOrders(call,orders), deps);
 }

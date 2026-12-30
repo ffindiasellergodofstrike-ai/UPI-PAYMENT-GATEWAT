@@ -1,9 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { archive, deliver } from '../server/archive.mjs';
 import { dailyExport } from '../server/daily-export.mjs';
 
-const env = { TELEGRAM_CHAT_ID:'12345', TELEGRAM_BOT_TOKEN:'123:'+'z'.repeat(35) };
 const today = Date.parse('2026-12-30T00:00:00+05:30');
 const order = {id:'example',reference:'demo',status:'pending',createdAt:today-400000,expiresAt:today-100000,source:'api',
   requestedPaise:100,payablePaise:100,customer:{name:'Test',email:'test@example.org',mobile:'+919999999999'}};
@@ -26,28 +24,6 @@ function fixture(orders = [order]) {
   };
   return { cursors, deps };
 }
-
-test('private workbook receipt advances the report only, failure retries the same orders', async () => {
-  const { deps, cursors } = fixture();
-  let sent = 0;
-  for (const mode of ['missing','failed','wrong','partial','ok','replay']) {
-    const send = (file,chat,token) => deliver(file,chat,token,async (_url,opts) => {
-      sent++;
-      const doc = opts.body.get('document');
-      assert.equal(file.data.subarray(0,2).toString(),'PK');
-      assert.match(file.name,/^Gateway_2026-12-29_/);
-      return Response.json({ok:mode!=='failed',result:{message_id:42,chat:{type:'private',id:mode==='wrong'?333:12345},
-        document:{file_id:'telegram',file_name:doc.name,file_size:mode==='partial'?1:doc.size}}});
-    });
-    const job = archive({env:mode==='missing'?{}:env,send,...deps});
-    if (['failed','wrong','partial'].includes(mode)) {
-      await assert.rejects(job);
-      assert.equal([...cursors.values()][0].completed,0);
-    } else await job;
-  }
-  assert.equal(sent,4);
-  assert.deepEqual([...cursors.values()],[{completed:today}]);
-});
 
 test('independent daily cursors catch up, include late confirmations and respect the IST boundary', async () => {
   const rows = [{...order,id:'a'}, {...order,id:'b',createdAt:today}];
