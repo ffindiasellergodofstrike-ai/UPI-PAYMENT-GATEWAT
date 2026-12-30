@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sheetClient, writeSheetOrders, syncOrders, reportCredentials } from '../server/sheet-orders.mjs';
+import { sheetClient, writeSheetOrders, syncOrders, syncDueOrders, reportCredentials } from '../server/sheet-orders.mjs';
 import { importHistory, reconcileHistory } from '../scripts/import-history.mjs';
 import { scheduleExports, runReport } from '../server/report-jobs.mjs';
+import { scheduleSheetHandoff } from '../server/storage.mjs';
 import { orderTable } from '../server/dashboard-export.mjs';
 
 const instant = Date.parse('2026-12-01T00:00:00+05:30');
@@ -183,17 +184,67 @@ test('Google permission failure keeps the cursor retryable and private',async()=
   assert.deepEqual(await syncOrders({env:{}}),{configured:false});
 });
 
-test('only a spreadsheet job is scheduled and retired deliveries are ignored',async t=>{
+test('nightly spreadsheet jobs are scheduled and retired deliveries are ignored',async t=>{
   const old = process.env.GOOGLE_SHEETS_FILE_ID;
   t.after(()=>{ if(old===undefined) delete process.env.GOOGLE_SHEETS_FILE_ID; else process.env.GOOGLE_SHEETS_FILE_ID=old; });
   process.env.GOOGLE_SHEETS_FILE_ID=file;
   const jobs=[];
   await scheduleExports(async(topic,msg)=>{assert.equal(topic,'daily-reports');jobs.push(msg);});
-  assert.deepEqual(jobs,[{kind:'sheets'}]);
+  assert.deepEqual(jobs, [{ kind: 'sheets' }, { kind: 'handoff' }]);
   const unexpected=async()=>assert.fail('obsolete job published');
   await runReport({kind:'telegram'},unexpected);
   delete process.env.GOOGLE_SHEETS_FILE_ID;
   await scheduleExports(unexpected);
+});
+
+test('sheet wakeup batches orders without scheduling before the ten-minute mark', async t => {
+  const old = process.env.GOOGLE_SHEETS_FILE_ID;
+  t.after(() => {
+    if (old === undefined) delete process.env.GOOGLE_SHEETS_FILE_ID;
+    else process.env.GOOGLE_SHEETS_FILE_ID = old;
+  });
+  process.env.GOOGLE_SHEETS_FILE_ID = file;
+  const time = instant + 200;
+  const rows = [
+    ['orders', example.id, 1, { ...example, createdAt: time - 10 }],
+    ['orders', 'another', 1, { ...example, createdAt: time }],
+    ['outbox', 'event', 1, {}]
+  ];
+  const jobs = [];
+  await scheduleSheetHandoff(rows, (...args) => jobs.push(args), time);
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0][0], 'daily-reports');
+  assert.equal(jobs[0][1].kind, 'handoff');
+  assert.ok(jobs[0][2].delaySeconds >= 600 && jobs[0][2].delaySeconds <= 606);
+});
+
+test('handoff retries a lost reply without creating a second row and keeps nightly progress', async () => {
+  const { call, tabs } = workbook();
+  const deps = snapshot({});
+  const acknowledged = [];
+  let order = example;
+  let revision = 1;
+  const read = async (op, input) => {
+    assert.equal(op, 'sheets');
+    if (input.op === 'due') return [[order.id, revision, order]];
+    assert.equal(input.op, 'ack');
+    acknowledged.push(input.args);
+    return true;
+  };
+  const options = { ...deps, clock: () => instant + 600000, transact: deps.db.transaction, read };
+  await assert.rejects(syncDueOrders({ ...options, client: async (route, body) => {
+    const response = await call(route, body);
+    if (route === '/values:batchUpdate') throw Error('Lost response');
+    return response;
+  } }), /Lost response/);
+  assert.deepEqual(acknowledged, []);
+  order = paid;
+  revision = 2;
+  assert.deepEqual(await syncDueOrders({ ...options, client: call }), { count: 1, pending: false });
+  assert.deepEqual(acknowledged, [[[order.id, 2]]]);
+  assert.equal(tabs.get('Orders 2026-12').rows.length, 2);
+  assert.equal(tabs.get('Orders 2026-12').rows[1][5], 'succeeded');
+  assert.deepEqual(deps.state(), { completed: instant });
 });
 
 function snapshot(orders) {

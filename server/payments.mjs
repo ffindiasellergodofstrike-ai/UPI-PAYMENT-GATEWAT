@@ -237,6 +237,7 @@ export function paymentStore(settings, db = distributed() ? supabaseStore() : { 
     },
     alerts() { return db.get(ROOT + '/alerts'); },
     orders() { return db.get(ROOT + '/orders'); },
+    botOrders: db.botOrders,
     async fail(id, now = Date.now()) {
       const result = await db.transaction(ROOT + '/orders/' + id, order => {
         if (!order) throw problem(404, 'Order not found');

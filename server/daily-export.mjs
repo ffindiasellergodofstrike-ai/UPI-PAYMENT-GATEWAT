@@ -33,7 +33,7 @@ export async function dailyExport(destination, write, {
         if (bucket !== 'orders' || !id || id !== order?.id || !Number.isSafeInteger(order.createdAt)) {
           throw Error('Invalid export record');
         }
-        if (order.createdAt >= end) continue;
+        if (order.createdAt >= end || order.createdAt > now - 600_000) continue;
         const changed = Math.max(order.createdAt, order.succeededAt || 0, order.failedAt || 0, order.reportUpdatedAt || 0);
         if (changed >= completed) orders.push(order);
       }

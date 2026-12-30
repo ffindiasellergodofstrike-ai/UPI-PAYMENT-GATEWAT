@@ -24,12 +24,17 @@ export async function rpc(op, args = {}, timeoutMs = 8000) {
       url.username || url.password || url.port || url.pathname !== '/' || url.search || url.hash) throw unavailable('supabase_config');
   const headers = { apikey:key, 'content-type':'application/json' };
   if (!key.startsWith('sb_secret_')) headers.authorization = 'Bearer ' + key;
-  const reserve = op === 'reserve' || op === 'reserveBatch';
+  const endpoint = {
+    reserve: 'upi_gateway_reserve', reserveBatch: 'upi_gateway_reserve_batch',
+    sheets: 'upi_sheet_handoff', botOrders: 'upi_bot_orders'
+  }[op] ?? 'upi_gateway';
+  const operation = endpoint === 'upi_gateway' ? { op, args }
+    : op === 'sheets' ? args : { args };
   const signal = AbortSignal.timeout(timeoutMs);
   let res;
   try {
-    res = await fetch(url.origin + '/rest/v1/rpc/' + (op==='reserveBatch' ? 'upi_gateway_reserve_batch' : reserve ? 'upi_gateway_reserve' : 'upi_gateway'), {
-      method:'POST', headers, body:JSON.stringify(reserve ? {args} : {op,args}), redirect:'error', signal
+    res = await fetch(url.origin + '/rest/v1/rpc/' + endpoint, {
+      method:'POST', headers, body:JSON.stringify(operation), redirect:'error', signal
     });
   } catch {
     throw unavailable(signal.aborted ? 'supabase_timeout' : 'supabase_network', { retryAfter: 1 });
@@ -178,6 +183,18 @@ export function reservationQueue(call) {
   });
 }
 
+// Round up so a worker can never run before the orders in its batch are due.
+export async function scheduleSheetHandoff(rows, publish = send, now = Date.now()) {
+  if (!process.env.GOOGLE_SHEETS_FILE_ID?.trim()) return;
+  const slots = new Set(rows.filter(([bucket]) => bucket === 'orders').map(([, , , order]) =>
+    Math.ceil(Math.max(now, order.createdAt + 600_000) / 5000)));
+  await Promise.all([...slots].map(slot => publish('daily-reports', { kind: 'handoff' }, {
+    delaySeconds: Math.ceil((slot * 5000 - now) / 1000) + 1,
+    retentionSeconds: 86400,
+    idempotencyKey: 'sheet-handoff-' + slot
+  })));
+}
+
 const queues=new WeakMap();
 function enqueue(call,input) {
   if (!queues.has(call)) queues.set(call,reservationQueue(call));
@@ -188,6 +205,7 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
   let verified;
   function projectChanges(rows) {
     if (!rows.length) return;
+    if (process.env.VERCEL === '1') background(scheduleSheetHandoff(rows));
     background(process.env.VERCEL === '1' ? scheduleProjections() : flush(rows, call, projectRow));
   }
   async function ready() {
@@ -250,7 +268,10 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
       throw unavailable(reason, { retryAfter: 1 });
     }
     if (result.created) projectChanges([['orders', result.order.id, result.revision, result.order]]);
-    else if (process.env.VERCEL === '1') background(scheduleProjections());
+    else if (process.env.VERCEL === '1') {
+      background(scheduleProjections());
+      background(scheduleSheetHandoff([['orders', result.order.id, result.revision, result.order]]));
+    }
     return { order: result.order, created: result.created };
   }
 
@@ -313,6 +334,7 @@ export function supabaseStore(call = rpc, background = defer, projectRow = mirro
   return {
     transaction,
     reserveAtomic,
+    botOrders: criteria => call('botOrders', criteria),
     async get(path) {
       const [b,k]=split(path);
       return k ? (await read([[b,k]]))[0]?.[3] ?? null : page(b);

@@ -62,6 +62,35 @@ async function merchantOrder(req, store, id) {
   return order;
 }
 
+function botView(order, now) {
+  return { ...view(order, now), siteId: order.siteId ?? null, source: order.source ?? 'api' };
+}
+
+async function readBotOrders(store, query, now) {
+  if (!store.botOrders) throw problem(503, 'Bot order list requires Supabase');
+  if (query.id !== undefined) {
+    const id = query.id;
+    if (typeof id !== 'string' || (!gatewayReferencePattern.test(id) && !idPattern.test(id))) {
+      throw problem(400, 'Invalid order ID');
+    }
+    const [order] = await store.botOrders({ lookup: id });
+    if (!order) throw problem(404, 'Order not found');
+    return botView(order, now);
+  }
+  const limit = Number(query.limit ?? 50);
+  const cursor = query.cursor ?? '0:';
+  const match = typeof cursor === 'string' && /^(\d{1,16}):([a-f0-9-]{36})?$/.exec(cursor);
+  const createdAt = match && Number(match[1]);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 ||
+      !match || !Number.isSafeInteger(createdAt) || (match[2] ? !idPattern.test(match[2]) : cursor !== '0:')) {
+    throw problem(400, 'Invalid order cursor or limit');
+  }
+  const page = await store.botOrders({ createdAt, id: match[2] ?? '', limit });
+  const orders = page.slice(0, limit).map(order => botView(order, now));
+  const last = orders.at(-1);
+  return { orders, nextCursor: page.length > limit ? last.createdAt + ':' + last.id : null };
+}
+
 function checkoutToken(id) {
   return mac(secret('GATEWAY_SIGNING_SECRET'), 'checkout-v2:' + id);
 }
@@ -130,6 +159,11 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
         requireBearer(req, 'GATEWAY_ADMIN_KEY');
         const report = await storageHealth();
         return send(report.supabase && report.distinct ? 200 : 503,report);
+      }
+      if (action === 'bot-orders') {
+        if (req.method !== 'GET') throw problem(405, 'Method not allowed');
+        requireBearer(req, 'GATEWAY_BOT_READ_KEY');
+        return send(200, await readBotOrders(deps.paymentStore({}), req.query, Date.now()));
       }
       if (action === 'health' && req.method === 'GET') return send(200, { ok: true, paymentsEnabled: process.env.GATEWAY_V2_ENABLED === 'true' });
       if (!dashboard && !['create', 'status', 'verify', 'checkout', 'android', 'gmail-push', 'confirm', 'fail', 'cron'].includes(action)) throw problem(404, 'Unknown endpoint');

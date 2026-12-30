@@ -615,15 +615,46 @@ test('ShopGarena signs success separately and retries only to the dedicated webs
   assert.deepEqual([...attempts.values()].sort(), [1, 1, 2]);
 });
 
-function request(handler, action, method, { body, headers = {}, id } = {}) {
+function request(handler, action, method, { body, headers = {}, id, query = {} } = {}) {
   let status;
   const responseHeaders = {};
-  return handler({ method, query: { action, id }, body, headers }, {
+  return handler({ method, query: { action, id, ...query }, body, headers }, {
     setHeader(key, value) { responseHeaders[key] = value; },
     status(code) { status = code; return this; },
     json(json) { return { status, json, headers: responseHeaders }; }
   });
 }
+
+test('bot can page all storefronts and read a recent payment with a dedicated key', async t => {
+  const botKey = 'read-only-' + key;
+  process.env.GATEWAY_BOT_READ_KEY = botKey;
+  t.after(() => { delete process.env.GATEWAY_BOT_READ_KEY; });
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const db = memoryDatabase();
+  const store = paymentStore(config, db);
+  const { order: first } = await store.create({ ...orderInput('bot-first', now - 1), customer: { name: 'Private' } });
+  const { order: second } = await store.create(orderInput('bot-second', now));
+  store.botOrders = async args => {
+    const orders = Object.values(await store.orders());
+    if (args.lookup) return orders.filter(order => [order.gatewayReference, order.id].includes(args.lookup));
+    return orders.filter(order => order.createdAt > args.createdAt).slice(0, args.limit + 1);
+  };
+  const handler = gateway({ paymentStore: () => store, dbConfigured: () => true, readSettings: () => config });
+  const authorize = secret => ({ authorization: 'Bearer ' + secret });
+  const list = (query, headers = authorize(botKey)) => request(handler, 'bot-orders', 'GET', { query, headers });
+  assert.equal((await list({}, authorize(key))).status, 401);
+  assert.equal((await list({ limit: 101 })).status, 400);
+  const { json: page } = await list({ limit: 1 });
+  assert.equal(page.orders[0].id, first.id);
+  assert.equal(page.orders[0].status, 'pending');
+  assert.equal('customer' in page.orders[0], false);
+  const { json: next } = await list({ limit: 1, cursor: page.nextCursor });
+  assert.equal(next.orders[0].id, second.id);
+  assert.equal(next.nextCursor, null);
+  assert.equal((await store.confirm(first.id, '123456789012', now)).status, 'succeeded');
+  assert.equal((await list({ id: first.gatewayReference })).json.status, 'succeeded');
+  assert.equal((await request(handler, 'status', 'GET', { id: first.id, headers: authorize(botKey) })).status, 401);
+});
 
 test('registered websites isolate credentials and verify Paytm Order IDs on shared UPI checkout', async t => {
   const at = paytmReceiptAt + 10_000;

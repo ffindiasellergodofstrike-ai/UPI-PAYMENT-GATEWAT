@@ -98,17 +98,24 @@ The current app never calls it. The migration preserves existing records and
 does not reconstruct data already removed. Keep old workbooks private.
 
 At 02:00 IST (subject to cron jitter), the authenticated `/api/archive` job
-queues a single spreadsheet report. Keep the `daily-reports` consumer enabled. The first run
-covers retained orders through the previous IST day. Subsequent runs pick up
-new orders and changes such as late confirmations. Each worker processes up
-to 2,500 source orders and queues a continuation when needed. The worker ignores
-retired delivery modes, including retries queued before the change.
+queues spreadsheet reconciliation and a sweep for outstanding handoffs. Keep the
+`daily-reports` consumer enabled. The nightly report processes up to 2,500 source
+orders per invocation. Both jobs queue continuations for remaining pages.
 
 ### Private order history in Google Sheets
 
+Apply `20261230174907_sheet_handoff_and_bot_orders.sql` before deploying this
+revision. Orders are immediately readable from Supabase. New orders become
+eligible for the Sheet ten minutes after creation. A delayed Vercel Queue job
+runs the handoff, and the nightly sweep recovers eligible rows if a publish
+fails. Queue delays and provider retries can add time. Late confirmations update
+the same Sheet row. Each worker acknowledges the exact revision written to Sheets.
+Supabase retains payment history so a delayed Paytm receipt, bot lookup or
+idempotent retry can still use the original order.
+
 1. Create a dedicated spreadsheet in the merchant's Google account with General access set to Restricted. Give Editor access only to the selected gateway service account. Enable the Google Sheets API in the account's Cloud project. No public link or additional Gmail scope is needed.
 2. In the server's Production environment, set `GOOGLE_SHEETS_FILE_ID` to the file ID between `/d/` and `/edit`. Set `GOOGLE_SHEETS_ACCOUNT_EMAIL` to the exact email of the configured Firebase identity with access. If omitted, `GOOGLE_SHEETS_ACCOUNT_INDEX` selects the configured identity by number from 1 to 4. Redeploy. Leave the file ID unset to pause reporting without affecting payment processing.
-3. The daily worker creates an `Orders YYYY-MM` tab per IST creation month. Use filter views for personal sorting. Keep these tabs dedicated to the exporter. Avoid changing headers or editing the Order ID column. The immutable ID in column E identifies the row, even for orders of the same amount. The 16 columns follow the dashboard order report. Untrusted text is sent as literal cell values. No QR payload, authentication keys or mailbox messages are exported.
+3. The report workers create an `Orders YYYY-MM` tab per IST creation month. Use filter views for personal sorting. Keep these tabs dedicated to the exporter. Avoid changing headers or editing the Order ID column. The immutable ID in column E identifies the row, even for orders of the same amount. The 16 columns follow the dashboard order report. Untrusted text is sent as literal cell values. No QR payload, authentication keys or mailbox messages are exported.
 4. After the first run, compare retained orders through the previous day with the report. A missing Editor grant, disabled API, quota error or ambiguous header/ID stalls only this destination. Fix the issue and allow queued retries to resume. A new file ID starts a fresh backfill of all retained orders. Monitor file size and access. Keep previous files restricted.
 
 For a full reconciliation, prepare a monthly tab with one frozen header row matching the Orders export. Set `GOOGLE_SHEETS_IMPORT_COMMIT` to the exact production Git commit SHA before deploying it. After storage checks pass the build checks write access, compares every retained order including today, writes new or changed rows and reads back all 16 fields. It keeps rows that only exist in the file. The daily worker shares the same lock and keeps its original progress so it can pick up later changes. A failed import leaves checkout available. The flag does nothing on other commits.

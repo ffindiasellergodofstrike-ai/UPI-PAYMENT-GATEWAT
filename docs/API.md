@@ -103,6 +103,16 @@ Send the order UUID or its displayed GWP reference. Registered storefronts and S
 
 A successful order's `verification` indicates the evidence source, such as `gmail_notification`, `android_notification` or `dashboard_verified`. New orders also return `gatewayReference`, the displayed `GWP` ID embedded in the QR as `tr` and returned by Paytm as **Order ID**. The gateway checks that reference, the exact paise amount and the payment window before confirming. Provider settlement records remain available through the provider.
 
+### Read-only bot access
+
+Configure a dedicated production `GATEWAY_BOT_READ_KEY` of at least 32 characters
+and send it in the `Authorization: Bearer <key>` header from your bot server.
+The key can read payments across all storefronts. Responses include order and
+storefront IDs, amounts, timestamps, status and verification source.
+
+- Use `GET /api/gateway?action=bot-orders&id=<uuid-or-GWP-reference>` as soon as you have the QR order ID. Poll a pending payment every 5–10 seconds or use the signed success webhook on the storefront. A payment becomes `succeeded` when the gateway accepts the matching payment evidence.
+- To crawl retained orders, start with `GET /api/gateway?action=bot-orders&limit=100`. Pass the returned `nextCursor` in the next request until it is null. The list is ordered by creation time and order ID. Start a fresh scan to include orders committed during a prior crawl.
+
 ## Verify a payment before fulfilment
 
 `POST /api/gateway?action=verify` uses the same merchant bearer credential as create and status. Send values stored by the storefront when it created the gateway order. The `id` request field accepts the UUID or the displayed `gatewayReference`. The `reference` request field remains the original storefront reference. `payableAmount` is the exact amount returned by create, including any requested paise.

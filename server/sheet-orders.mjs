@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { rpc, supabaseStore } from './storage.mjs';
 import { JWT } from 'google-auth-library';
 import { digest } from './payments.mjs';
 import { orderTable } from './dashboard-export.mjs';
@@ -148,4 +150,47 @@ export async function syncOrders({env = process.env, client, ...deps} = {}) {
   if (!id) return {configured:false};
   const call = client || sheetClient(id,reportCredentials(env));
   return dailyExport(reportDestination(id), orders => writeSheetOrders(call,orders), deps);
+}
+
+// Share the destination lease with the nightly export and full reconciliation.
+export async function syncDueOrders({
+  env = process.env, client, clock = Date.now, read = rpc, transact = supabaseStore().transaction
+} = {}) {
+  const id = env.GOOGLE_SHEETS_FILE_ID?.trim();
+  if (!id) return { configured: false };
+  const call = client || sheetClient(id, reportCredentials(env));
+  const path = 'checkoutV2/slots/export-' + reportDestination(id);
+  const owner = randomUUID();
+  const now = clock();
+  const lease = await transact(path, state => {
+    if (state?.until > now) return;
+    return { ...state, owner, until: now + 90_000 };
+  });
+  if (!lease.changed) return { busy: true };
+  try {
+    const rows = await read('sheets', { op: 'due' });
+    const batch = rows.slice(0, 100);
+    for (const [key, revision, order] of batch) {
+      if (order?.id !== key || !Number.isSafeInteger(revision) || !Number.isSafeInteger(order.createdAt)) {
+        throw Error('Invalid sheet handoff record');
+      }
+    }
+    if (batch.length) {
+      const deadline = now + 43_000;
+      await writeSheetOrders((route, body) => {
+        if (clock() >= deadline) throw Error('Sheet handoff deadline reached');
+        return call(route, body);
+      }, batch.map(row => row[2]), now);
+      if (await read('sheets', { op: 'ack', args: batch.map(([key, revision]) => [key, revision]) }) !== true) {
+        throw Error('Sheet acknowledgement failed');
+      }
+    }
+    return { count: batch.length, pending: rows.length > batch.length };
+  } finally {
+    await transact(path, state => {
+      if (state?.owner !== owner) return;
+      const { owner: releasedOwner, until, ...progress } = state;
+      return progress;
+    });
+  }
 }

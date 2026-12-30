@@ -22,6 +22,12 @@ if (process.env.VERCEL_ENV === 'production') {
   if (!(await rpc('reserve',{check:true})).ready) throw Error('Apply the atomic reservation migration before deploying.');
   const checks=await rpc('reserveBatch',[{check:true},{check:true}]);
   if (checks.length!==2 || !checks.every(item=>item.ready)) throw Error('Apply batch reservation migration.');
+  if (process.env.GOOGLE_SHEETS_FILE_ID?.trim() || process.env.GATEWAY_BOT_READ_KEY?.trim()) {
+    if (await rpc('sheets', { op: 'check' }) !== true ||
+        !Array.isArray(await rpc('botOrders', { createdAt: 0, id: '', limit: 1 }))) {
+      throw Error('Apply the sheet handoff and bot order migration before deploying.');
+    }
+  }
   const entries=await rpc('page',{bucket:'orders'});
   const sample=entries.find(([,,,order])=>order.gatewayReference);
   if (sample) {
