@@ -67,7 +67,7 @@ function botView(order, now) {
 }
 
 async function readBotOrders(store, query, now) {
-  if (!store.botOrders) throw problem(503, 'Bot order list requires Supabase');
+  if (!store.botOrders) throw problem(503, 'Order lookup unavailable');
   if (query.id !== undefined) {
     const id = query.id;
     if (typeof id !== 'string' || (!gatewayReferencePattern.test(id) && !idPattern.test(id))) {
@@ -162,6 +162,7 @@ export function gateway(deps = { paymentStore, pollGmail, retryEvents, sendEvent
       }
       if (action === 'bot-orders') {
         if (req.method !== 'GET') throw problem(405, 'Method not allowed');
+        if (!secret('GATEWAY_BOT_READ_KEY', false)) throw problem(503, 'Order lookup unavailable');
         requireBearer(req, 'GATEWAY_BOT_READ_KEY');
         return send(200, await readBotOrders(deps.paymentStore({}), req.query, Date.now()));
       }

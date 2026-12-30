@@ -37,6 +37,8 @@ if (process.env.VERCEL_ENV === 'production') {
     console.log('Gateway indexed lookup verified');
   }
   await import('./check-webhooks.mjs');
+  const { checkReaders } = await import('./check-readers.mjs');
+  console.log('Reader readiness', JSON.stringify(await checkReaders(sample?.[3]?.gatewayReference)));
   if (sample && process.env.GOOGLE_SHEETS_BENCHMARK_COMMIT &&
       process.env.GOOGLE_SHEETS_BENCHMARK_COMMIT===process.env.VERCEL_GIT_COMMIT_SHA) {
     try {

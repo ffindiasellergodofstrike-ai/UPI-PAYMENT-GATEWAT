@@ -231,3 +231,28 @@ Pass the trusted HTTPS gateway origin and private siteKey. Call the returned fun
 the persisted checkout key and order body. It returns a Fetch Response. The helper limits
 concurrent creates to 24 and replays transient failures at most twice within 45 seconds.
 For a lost response, reuse the same key and unchanged order. Respect Retry-After on a final error.
+
+### Merchant bot example for Node.js
+
+Keep `GATEWAY_BOT_READ_KEY` in your bot server's private environment. Use the
+same read-only key configured on the gateway. Never give this key to customers,
+embed it in a webpage or use the dashboard password in its place.
+
+From the repository, run `node scripts/bot-orders.mjs` to count all orders.
+Run `node scripts/bot-orders.mjs GWP00000000000101` with your own GWP number
+to check one payment. In a server-side module you can use the same client.
+
+```js
+import { orderReader } from './scripts/bot-orders.mjs';
+
+const reader = orderReader();
+const order = await reader.get(gatewayReference);
+for await (const record of reader.all()) {
+  await saveByOrderId(record.id, record);
+}
+```
+
+The list includes all stores. Restrict the bot's users to their own orders.
+A newly scanned QR may stay pending until the matching payment notification
+arrives. Read the same ID again for updates. Use the signed success webhook
+or the storefront verification endpoint before fulfilment.

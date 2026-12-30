@@ -66,16 +66,27 @@ export async function requireGmailPush(req, data, verifier = google) {
   return String(notification.historyId);
 }
 
+async function mailboxProfile(fetcher, headers) {
+  const profile = await json(fetcher, API + '/profile', { headers });
+  if (!/^\d+$/.test(profile.historyId) || (process.env.GMAIL_MAILBOX &&
+      profile.emailAddress?.toLowerCase() !== process.env.GMAIL_MAILBOX.toLowerCase())) {
+    throw new Error('Unexpected Gmail profile');
+  }
+  return profile;
+}
+
+// A production readiness check should never trigger a scan or move its cursor.
+export async function checkMailbox(fetcher = fetch) {
+  await mailboxProfile(fetcher, await gmailHeaders(fetcher));
+  return true;
+}
+
 // Capture a history watermark BEFORE listing messages. New arrivals during
 // pagination are picked up by history.list after the last bootstrap page.
 async function pageOfMail(cursor, senders, label, headers, fetcher, now, sync) {
   const history = Boolean(cursor.since);
   if (sync && !history && !cursor.after) {
-    const profile = await json(fetcher, API + '/profile', { headers });
-    if (!/^\d+$/.test(profile.historyId) || (process.env.GMAIL_MAILBOX &&
-        profile.emailAddress?.toLowerCase() !== process.env.GMAIL_MAILBOX.toLowerCase())) {
-      throw new Error('Unexpected Gmail profile');
-    }
+    const profile = await mailboxProfile(fetcher, headers);
     cursor = { watermark: profile.historyId, after: Math.floor((now - 86_400_000) / 1000),
       before: Math.floor(now / 1000) + 1 };
     await sync.save(cursor);
