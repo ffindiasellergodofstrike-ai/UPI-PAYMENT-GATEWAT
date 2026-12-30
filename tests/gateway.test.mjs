@@ -605,7 +605,13 @@ test('ShopGarena signs success separately and retries only to the dedicated webs
     return new Response(null, { status: event.payment.id === one.id && count === 1 ? 409 : 204 });
   };
   await retryEvents(store, settings, now, fetcher);
-  await retryEvents(store, settings, now + 60_000, fetcher);
+  // The worker adds elapsed milliseconds to its start time before delivery.
+  const pending = Object.values(await store.outbox()).find(event=>event.body.payment.id===one.id);
+  assert.equal(pending.attempts,1);
+  assert.ok(pending.nextAt >= now + 60_000);
+  await retryEvents(store, settings, pending.nextAt - 1, fetcher);
+  assert.equal(attempts.get(pending.body.id),1);
+  await retryEvents(store, settings, pending.nextAt, fetcher);
   assert.deepEqual([...attempts.values()].sort(), [1, 1, 2]);
 });
 

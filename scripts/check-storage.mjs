@@ -31,6 +31,19 @@ if (process.env.VERCEL_ENV === 'production') {
     console.log('Gateway indexed lookup verified');
   }
   await import('./check-webhooks.mjs');
+  if (sample && process.env.GOOGLE_SHEETS_BENCHMARK_COMMIT &&
+      process.env.GOOGLE_SHEETS_BENCHMARK_COMMIT===process.env.VERCEL_GIT_COMMIT_SHA) {
+    try {
+      const {latencyCheck}=await import('./latency-check.mjs');
+      const store=paymentStore({});
+      const [,id,,{gatewayReference}]=sample;
+      const result=await latencyCheck({probe:()=>rpc('probe'),
+        lookup:async()=>(await store.getByGatewayReference(gatewayReference))?.id===id});
+      console.log('Storage benchmark ms',JSON.stringify(result));
+    } catch {
+      console.warn('Storage benchmark incomplete');
+    }
+  }
   if (process.env.GOOGLE_SHEETS_FILE_ID && process.env.GOOGLE_SHEETS_IMPORT_COMMIT &&
       process.env.GOOGLE_SHEETS_IMPORT_COMMIT === process.env.VERCEL_GIT_COMMIT_SHA) {
     // Explicit full reconciliation for this revision only. The daily job stays independent.
