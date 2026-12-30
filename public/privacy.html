@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b2625">
+  <title>Privacy Policy · UPI PAYMENT GATEWWAY</title>
+  <link rel="stylesheet" href="/policy.css">
+</head>
+<body id="top">
+  <header>
+    <div class="wrap">
+      <span class="brand">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13M4 12l7-7"/></svg>
+        UPI PAYMENT GATEWWAY
+      </span>
+      <a class="back" href="/"><span aria-hidden="true">←</span> Merchant dashboard</a>
+    </div>
+  </header>
+  <main class="wrap">
+    <p class="date">Effective <time datetime="2026-12-30">30 December 2026</time></p>
+    <h1>Privacy Policy</h1>
+    <p class="intro">This policy explains how our private merchant dashboard and checkout use order details and payment notifications to confirm UPI payments.</p>
+    <div class="layout">
+      <nav aria-label="On this page">
+        <strong>On this page</strong>
+          <a href="#orders">Order information</a>
+          <a href="#gmail">Gmail access</a>
+          <a href="#sharing">Storage and sharing</a>
+          <a href="#retention">Security and retention</a>
+          <a href="#control">Access and deletion</a>
+      </nav>
+      <article>
+          <section id="orders">
+            <h2>Order information</h2>
+            <p>The merchant creates a payment request with a store reference and amount. The store may also send the customer’s name, mobile number and email address. The gateway records the payment reference, time, status and any matching bank transaction reference (UTR).</p>
+            <p>We use these details to identify orders, check incoming payments, prevent duplicate confirmations, notify the store and resolve payment queries. Customers pay in their own UPI app and do not need to connect a Google account.</p>
+          </section>
+          <section id="gmail">
+            <h2>Gmail access</h2>
+            <p>Only the merchant connects a mailbox. Google’s read-only Gmail permission (<code>gmail.readonly</code>) allows the gateway to read mailbox messages and settings. The gateway uses this access in the background to reconcile payment receipts, including when the dashboard is closed. It cannot send, edit or delete email with this permission.</p>
+            <p>The gateway checks the mailbox address, message history and configured labels. It can retrieve full messages, including headers and bodies, before filtering them for trusted payment senders. It checks sender authentication and looks for the amount, time, merchant, order reference and transaction identifiers. It may process other messages during filtering. A dedicated payment inbox limits that exposure.</p>
+            <p>We retain sync progress, message identifiers or their hashes, and verification results. The payment ledger does not store complete email bodies. A configured Android device can also supply payment notification details for reconciliation.</p>
+          </section>
+          <section id="sharing">
+            <h2>Storage and sharing</h2>
+            <p>Vercel hosts the service. Google provides Gmail and notification delivery. Supabase and Firebase store payment and verification records. The gateway sends order status and payment references to the relevant connected store. Merchant reports may include customer details and transaction references and can be delivered to the merchant’s configured Telegram chat.</p>
+            <p>We use Google account data for payment reconciliation and related support. We do not sell Google user data or use it for advertising. Our use and transfer of information received from Google APIs follows the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including its Limited Use requirements.</p>
+          </section>
+          <section id="retention">
+            <h2>Security and retention</h2>
+            <p>The dashboard requires merchant authentication. The server uses HTTPS and stores Google credentials in server-side configuration. Keep dashboard credentials and exported reports private.</p>
+            <p>Open orders, disputed payments and pending notifications remain available for follow-up. Eligible orders are archived in batches. Reports and transaction references can remain after an order leaves the dashboard for reconciliation, duplicate prevention, recordkeeping and dispute resolution.</p>
+          </section>
+          <section id="control">
+            <h2>Access and deletion</h2>
+            <p>The merchant can revoke Gmail access in <a href="https://myaccount.google.com/connections">Google Account connections</a>. This stops future mailbox access and can interrupt automatic confirmation. Revocation does not delete existing payment records.</p>
+            <p>To request access, correction or deletion of your data, identify the order or connected account. We may need to verify your identity and keep records required by law or to resolve a dispute. Contact the merchant through the support channel on your order or at <a href="mailto:support@gateway.co.in">support@gateway.co.in</a>. Share your order reference, not your PIN, OTP, password or sign-in key.</p>
+          </section>
+      </article>
+    </div>
+  </main>
+  <footer>
+    <div class="wrap">
+      <a href="/terms.html">Terms &amp; Conditions</a>
+      <a href="#top">Back to top <span aria-hidden="true">↑</span></a>
+    </div>
+  </footer>
+</body>
+</html>
