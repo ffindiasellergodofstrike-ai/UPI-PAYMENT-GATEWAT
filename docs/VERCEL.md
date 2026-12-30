@@ -108,3 +108,12 @@ For existing Telegram backups, keep `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`
 in Production. Send only to a private chat. The worker verifies the private
 destination, filename, size and receipt before saving progress. A lost reply
 may cause a repeat delivery. No report can mark an order as paid or erase it.
+
+### Private order history in Google Sheets
+
+1. Create a dedicated spreadsheet in the merchant's Google account with General access set to Restricted. Give Editor access only to the selected gateway service account. Enable the Google Sheets API in the account's Cloud project. No public link or additional Gmail scope is needed.
+2. In the server's Production environment, set `GOOGLE_SHEETS_FILE_ID` to the file ID between `/d/` and `/edit`. Set `GOOGLE_SHEETS_ACCOUNT_INDEX` to 1, 2, 3 or 4 to select the corresponding configured Firebase service identity. Redeploy. Leave the file ID unset to pause this destination without affecting payment processing or private workbook delivery.
+3. The daily worker creates an `Orders YYYY-MM` tab per IST creation month. Use filter views for personal sorting. Keep these tabs dedicated to the exporter. Avoid changing headers or editing the Order ID column. The immutable ID in column E identifies the row, even for orders of the same amount. The 16 columns follow the dashboard order report. Untrusted text is sent as literal cell values. No QR payload, authentication keys or mailbox messages are exported.
+4. After the first run, compare retained orders through the previous day with the report. A missing Editor grant, disabled API, quota error or ambiguous header/ID stalls only this destination. Fix the issue and allow queued retries to resume. A new file ID starts a fresh backfill of all retained orders. Monitor file size and access. Keep previous files restricted.
+
+The dashboard and verification service always use the payment ledger. Spreadsheet edits cannot approve, reject or remove payments. Report jobs accept no caller-supplied spreadsheet IDs, customer values or URLs.

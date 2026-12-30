@@ -61,6 +61,10 @@ function orderDetails(orders) {
   };
 }
 
+export function orderTable(records, now) {
+  return orderDetails(matchingOrders(records, {}, now).filtered);
+}
+
 function csvCell(value) {
   let text = String(value);
   // Preserve normalized phone numbers, but neutralize user-supplied spreadsheet formulas.

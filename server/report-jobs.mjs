@@ -2,10 +2,14 @@ import { send } from '@vercel/queue';
 import { distributed } from './storage.mjs';
 import { archive } from './archive.mjs';
 
-const jobs = { telegram: archive };
+const jobs = {
+  telegram: archive,
+  sheets: async () => (await import('./sheet-orders.mjs')).syncOrders()
+};
 
 export async function scheduleExports(publish = send) {
-  await Promise.all(Object.keys(jobs).map(kind => publish('daily-reports', { kind }, { retentionSeconds: 86400 })));
+  const kinds = process.env.GOOGLE_SHEETS_FILE_ID?.trim() ? ['telegram', 'sheets'] : ['telegram'];
+  await Promise.all(kinds.map(kind => publish('daily-reports', { kind }, { retentionSeconds: 86400 })));
 }
 
 export async function runReport({ kind }, publish = send) {

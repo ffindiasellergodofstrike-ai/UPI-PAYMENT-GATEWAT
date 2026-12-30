@@ -60,7 +60,10 @@ test('independent daily cursors catch up, include late confirmations and respect
   rows[0].succeededAt = today + 1000;
   deps.clock = () => today + 86400000;
   await dailyExport('first',write,deps);
-  assert.deepEqual(batches,[['a'],['a'],['a','b']]);
+  rows[0].reportUpdatedAt = today + 86400001;
+  deps.clock = () => today + 2 * 86400000;
+  await dailyExport('first',write,deps);
+  assert.deepEqual(batches,[['a'],['a'],['a','b'],['a']]);
 });
 
 test('a second worker cannot duplicate the export and pages resume without deleting source rows', async () => {

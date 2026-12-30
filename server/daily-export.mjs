@@ -34,8 +34,8 @@ export async function dailyExport(destination, write, {
           throw Error('Invalid export record');
         }
         if (order.createdAt >= end) continue;
-        const changed = Math.max(order.createdAt, order.succeededAt || 0, order.failedAt || 0);
-        if (changed >= completed || order.reviewReason && destination !== 'telegram') orders.push(order);
+        const changed = Math.max(order.createdAt, order.succeededAt || 0, order.failedAt || 0, order.reportUpdatedAt || 0);
+        if (changed >= completed) orders.push(order);
       }
       more = rows.length === 250;
       if (more && cursor === rows.at(-1)[1]) throw Error('Export page repeated');

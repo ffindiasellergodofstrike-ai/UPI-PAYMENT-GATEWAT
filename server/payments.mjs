@@ -310,6 +310,7 @@ export function paymentStore(settings, db = distributed() ? supabaseStore() : { 
         if (order.observedReference && order.observedReference !== reference) throw problem(409, 'Reference differs from the observed transfer');
         state.references[key] = { id, at: now };
         order.confirmedReference = reference;
+        order.reportUpdatedAt = now;
         if (order.status !== 'succeeded') complete(state, order, 'dashboard_verified', now, settings);
         return state;
       }, { keys:[['orders',id],['references',key]] });
@@ -382,6 +383,7 @@ function applyAlert(state, alert, settings, now) {
   if (start < order.createdAt || end >= (closedAt ?? matchUntil(order))) {
     if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
     order.reviewReason = 'reservation_boundary';
+    order.reportUpdatedAt = now;
     return { result: 'ambiguous', reason: 'reservation_boundary', orderId: order.id };
   }
   const androidConfirmed = alert.source === 'android' && settings.autoConfirm;
@@ -394,6 +396,7 @@ function applyAlert(state, alert, settings, now) {
   if (alert.reference) {
     state.references[referenceKey] = { id: order.id, at: now };
     order.observedReference = alert.reference;
+    order.reportUpdatedAt = now;
   }
   order.sources = { ...order.sources, [alert.source]: true };
   if (order.status === 'succeeded') return { result: 'already_succeeded', orderId: order.id };
