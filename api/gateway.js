@@ -77,7 +77,7 @@ function paymentInstructions(order, settings) {
   const result = { ...view(order), checkoutUrl: settings.origin + '/checkout.html#' + order.id + '.' + checkoutToken(order.id) };
   if (order.status !== 'pending' || result.status !== 'pending' || order.account !== settings.account) return result;
   const args = new URLSearchParams({
-    pa: settings.vpa, pn: settings.name, am: result.payableAmount, cu: 'INR',
+    pa: settings.vpa, pn: settings.name, ...settings.qrFields, am: result.payableAmount, cu: 'INR',
     tn: 'Order ' + (order.gatewayReference ?? order.id), ...(order.gatewayReference && { tr: order.gatewayReference })
   });
   const upiUri = 'upi://pay?' + args.toString().replaceAll('+', '%20');

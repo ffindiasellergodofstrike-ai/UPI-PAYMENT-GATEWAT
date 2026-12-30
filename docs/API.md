@@ -77,7 +77,7 @@ Example response
 }
 ```
 
-All timestamps are Unix milliseconds. A new QR has a five-minute expiry. During that window, an active pending order includes `qr` and `upiUri`. An expired link can still show status. New orders have equal requested and payable amounts, including any fractional amount explicitly requested.
+All timestamps are Unix milliseconds. A new QR has a five-minute expiry. During that window, an active pending order includes `qr` and `upiUri`. When [Paytm QR fields](VERCEL.md#optional-paytm-shop-qr-fields) are configured, both carry the same `mc`, `orgid` and `paytmqr` values. Use the returned URI directly. An expired link can still show status. New orders have equal requested and payable amounts, including any fractional amount explicitly requested.
 
 Multiple orders can share the same amount. Auto-confirmation requires a matching GWP ID, receiving account, exact amount and payment window. Notifications without the GWP ID cannot auto-confirm. Keep the original payable amount for outstanding orders created before the change.
 

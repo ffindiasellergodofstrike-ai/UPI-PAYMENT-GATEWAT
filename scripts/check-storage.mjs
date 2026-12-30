@@ -3,6 +3,11 @@ import { distributed, storageHealth } from '../server/storage.mjs';
 // Preview builds use mocks only. Production probes write a single health marker
 // in each RTDB. Never print response bodies, account IDs, credentials or URLs.
 if (process.env.VERCEL_ENV === 'production') {
+  if (process.env.PAYTM_QR_FIELDS?.trim()) {
+    const { settings } = await import('../server/config.mjs');
+    settings(); // Block deployment on a mismatched receiving account before serving orders.
+    console.log('Paytm QR fields match the configured receiving account');
+  }
   const report = await storageHealth();
   console.log('Gateway storage checks', JSON.stringify(report));
   if (!report.supabase || !report.distinct || !distributed() || !report.migrated) {

@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import { gateway } from '../api/gateway.js';
 import { androidAlert, gmailAlert } from '../server/alerts.mjs';
 import { pollGmail, requireGmailPush, watchGmail } from '../server/gmail.mjs';
-import { mac } from '../server/config.mjs';
+import { mac, paytmQrFields } from '../server/config.mjs';
+import { qrDataUrl } from '../server/qr.mjs';
 import { amountPaise, digest, paymentStore, reserve, view } from '../server/payments.mjs';
 import { queueVerifiedEvents, retryEvents, sendEvent, sendQueuedEvent, scheduleRetry } from '../server/webhooks.mjs';
 import { postSiteHook } from '../server/site-hooks.mjs';
@@ -1387,6 +1388,47 @@ test('ten identical ₹499 checkouts settle by GWP only, including duplicate Gma
   }
 });
 
+test('Paytm QR fields are optional, restricted to merchant metadata and bound to the receiving VPA', () => {
+  const vpa = 'paytmqrstore123@paytm';
+  const valid = 'mc=5499&orgid=000000&paytmqr=STORE123';
+  assert.deepEqual(paytmQrFields(vpa, undefined), {});
+  assert.deepEqual(paytmQrFields(vpa, '  '), {});
+  assert.deepEqual(paytmQrFields(vpa, valid), { mc: '5499', orgid: '000000', paytmqr: 'STORE123' });
+  for (const fields of [
+    valid.replace('5499', '549'), valid.replace('5499', '0000'), valid.replace('000000', 'abc123'),
+    valid.replace('STORE123', 'OTHER'), valid.replace('paytmqr=STORE123', 'mc=1234'),
+    valid + '&mode=02&sign=sample', valid + '&pa=another%40paytm', valid + '&am=1',
+    valid + '&mc=1234', 'mc=5499&orgid=000000'
+  ]) {
+    assert.throws(() => paytmQrFields(vpa, fields), { status: 503 });
+  }
+  assert.throws(() => paytmQrFields('paytmqrstore123@other', valid), { status: 503 });
+});
+
+test('Paytm checkout and QR use the same merchant fields and preserve the configured name and order', async () => {
+  const vpa = 'paytmqrstore123@paytm';
+  const qrFields = paytmQrFields(vpa, 'mc=5499&orgid=000000&paytmqr=STORE123');
+  const settings = { ...config, vpa, qrFields, name: 'Shop & Co' };
+  const store = paymentStore(settings, memoryDatabase());
+  const handler = gateway({ paymentStore: () => store, dbConfigured: () => true, readSettings: () => settings });
+  const headers = { authorization: 'Bearer ' + key, 'idempotency-key': 'paytm-qr' };
+  const created = await request(handler, 'create', 'POST', {
+    headers, body: { reference: 'qr-test', amount: '399.00', mc: '1234', paytmqr: 'OTHER', mode: '02', sign: 'sample' }
+  });
+  assert.equal(created.status, 201);
+  const { id, upiUri, qr, gatewayReference, checkoutUrl } = created.json;
+  const params = new URL(upiUri).searchParams;
+  assert.equal(params.size, 9);
+  assert.deepEqual(Object.fromEntries(params), {
+    pa: vpa, pn: settings.name, ...qrFields, am: '399.00', cu: 'INR', tn: 'Order ' + gatewayReference, tr: gatewayReference
+  });
+  assert.equal(qr, qrDataUrl(upiUri));
+  const [, token] = new URL(checkoutUrl).hash.slice(1).split('.');
+  const checkout = await request(handler, 'checkout', 'POST', { body: { id, token } });
+  assert.equal(checkout.json.upiUri, upiUri);
+  assert.equal(checkout.json.qr, qr);
+});
+
 test('UPI instructions carry exact INR and the GWP ID from ₹1 to ₹1,00,000', async () => {
   const store = paymentStore(config, memoryDatabase());
   const handler = gateway({ paymentStore: () => store, dbConfigured: () => true, readSettings: () => config });
@@ -1400,6 +1442,7 @@ test('UPI instructions carry exact INR and the GWP ID from ₹1 to ₹1,00,000',
     assert.equal(payment.requestedAmount, amount);
     assert.equal(payment.payableAmount, amount);
     const params = new URL(payment.upiUri).searchParams;
+    assert.deepEqual([...params.keys()], ['pa', 'pn', 'am', 'cu', 'tn', 'tr']);
     assert.equal(params.get('am'), amount);
     assert.equal(params.get('tr'), payment.gatewayReference);
     assert.match(payment.qr, /^data:image\/png;base64,/);

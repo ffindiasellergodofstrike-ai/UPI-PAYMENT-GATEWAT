@@ -28,6 +28,22 @@ export function verificationModes() {
   };
 }
 
+// Only carry merchant metadata from a matching Paytm QR. A shop QR signature
+// and its secure mode do not authenticate a newly constructed order URI.
+export function paytmQrFields(vpa, value) {
+  if (!value?.trim()) return {};
+  const fields = new URLSearchParams(value.trim());
+  const mc = fields.get('mc');
+  const orgid = fields.get('orgid');
+  const paytmqr = fields.get('paytmqr');
+  if (fields.size !== 3 || !/^\d{4}$/.test(mc) || mc === '0000' ||
+      !/^\d{6}$/.test(orgid) || !/^[a-z0-9]+$/i.test(paytmqr ?? '') ||
+      vpa?.toLowerCase() !== 'paytmqr' + paytmqr.toLowerCase() + '@paytm') {
+    throw problem(503, 'Invalid PAYTM_QR_FIELDS for receiving account');
+  }
+  return { mc, orgid, paytmqr };
+}
+
 export function settings() {
   const vpa = process.env.PAYTM_UPI_ID?.trim();
   const name = process.env.PAYTM_PAYEE_NAME?.trim();
@@ -54,6 +70,7 @@ export function settings() {
   }
   return {
     vpa, name, origin: origin.origin, webhookUrl, shopWebhook, account: digest(vpa.toLowerCase()),
+    qrFields: paytmQrFields(vpa, process.env.PAYTM_QR_FIELDS),
     ...verificationModes()
   };
 }

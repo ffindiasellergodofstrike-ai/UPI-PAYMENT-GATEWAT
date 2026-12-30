@@ -8,6 +8,12 @@ The gateway keeps the Android notification path and exact payable amount, includ
 2. In **Settings → Environment Variables**, configure the matching environment using [the variable template](../.env.example). Keep the existing Firebase credentials, `PAYTM_UPI_ID`, `PAYTM_PAYEE_NAME` and gateway secrets for an existing installation. `APP_BASE_URL` is the exact HTTPS gateway origin. For Gmail-only mode, set `ANDROID_AUTO_CONFIRM=false` and `GMAIL_AUTO_CONFIRM=true`.
 3. Configure a separate `CRON_SECRET` and set `GATEWAY_V2_ENABLED=true` when the environment is ready. Deploy after changing environment variables. If an external service needs to reach the preview, configure access to the Gmail push URL on that test deployment so Pub/Sub can reach it. The route itself validates the Google push identity.
 
+### Optional Paytm shop QR fields
+
+For a matching `paytmqr<ID>@paytm` receiving address, set `PAYTM_QR_FIELDS` to the three merchant fields from its Paytm Business QR. An example with a fictitious ID is `mc=5499&orgid=000000&paytmqr=STORE123` for `paytmqrstore123@paytm`. Preserve leading zeroes and use the category assigned to your own merchant. Clear or replace the setting when changing accounts. Production builds validate the fields against the configured UPI ID.
+
+Leave the setting empty to use the original order URI. The gateway keeps the configured name, exact amount and GWP reference. It rejects additional fields, including a static QR's `mode` and `sign`. A signed checkout requires a provider-issued payload for that order.
+
 ## 2. Authorize read-only Gmail access
 
 1. In Google Cloud, enable **Gmail API** and **Pub/Sub**. Configure the Google OAuth consent screen for the account that receives Paytm payment emails.
