@@ -328,7 +328,7 @@ async function hookAction(operation) {
   controls.forEach(el => { el.disabled = true; });
   $('save-hook').textContent = read ? 'Save & enable' : 'Saving…';
   showMessage('hook-error');
-  showMessage('hook-status', read ? 'Reading saved settings…' : 'Saving and checking the database…');
+  showMessage('hook-status', read ? 'Reading saved settings…' : 'Saving and checking your settings…');
   try {
     let result;
     try {
@@ -350,7 +350,7 @@ async function hookAction(operation) {
     if (read) {
       $('disable-hook').hidden = !site.webhookEnabled;
       $('hook-secret').required = !site.webhookConfigured;
-      showMessage('hook-status', 'Database: ' + message + '. Unsaved input is unchanged.');
+      showMessage('hook-status', 'Saved settings · ' + message + '. Unsaved input is unchanged.');
       return;
     }
     $('hook-modal').close();
