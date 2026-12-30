@@ -1405,7 +1405,7 @@ test('Paytm QR fields are optional, restricted to merchant metadata and bound to
   assert.throws(() => paytmQrFields('paytmqrstore123@other', valid), { status: 503 });
 });
 
-test('Paytm checkout and QR use the same merchant fields and preserve the configured name and order', async () => {
+test('only the scanned Paytm QR uses mode 01 and both paths preserve merchant and order fields', async () => {
   const vpa = 'paytmqrstore123@paytm';
   const qrFields = paytmQrFields(vpa, 'mc=5499&orgid=000000&paytmqr=STORE123');
   const settings = { ...config, vpa, qrFields, name: 'Shop & Co' };
@@ -1422,7 +1422,7 @@ test('Paytm checkout and QR use the same merchant fields and preserve the config
   assert.deepEqual(Object.fromEntries(params), {
     pa: vpa, pn: settings.name, ...qrFields, am: '399.00', cu: 'INR', tn: 'Order ' + gatewayReference, tr: gatewayReference
   });
-  assert.equal(qr, qrDataUrl(upiUri));
+  assert.equal(qr, qrDataUrl(upiUri + '&mode=01'));
   const [, token] = new URL(checkoutUrl).hash.slice(1).split('.');
   const checkout = await request(handler, 'checkout', 'POST', { body: { id, token } });
   assert.equal(checkout.json.upiUri, upiUri);
@@ -1446,6 +1446,7 @@ test('UPI instructions carry exact INR and the GWP ID from ₹1 to ₹1,00,000',
     assert.equal(params.get('am'), amount);
     assert.equal(params.get('tr'), payment.gatewayReference);
     assert.match(payment.qr, /^data:image\/png;base64,/);
+    assert.equal(payment.qr, qrDataUrl(payment.upiUri + '&mode=01'));
   }
 });
 

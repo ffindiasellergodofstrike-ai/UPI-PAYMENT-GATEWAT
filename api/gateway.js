@@ -81,7 +81,8 @@ function paymentInstructions(order, settings) {
     tn: 'Order ' + (order.gatewayReference ?? order.id), ...(order.gatewayReference && { tr: order.gatewayReference })
   });
   const upiUri = 'upi://pay?' + args.toString().replaceAll('+', '%20');
-  return { ...result, upiUri, qr: qrDataUrl(upiUri) };
+  // Only the scanned QR uses initiation mode 01. The app button opens an intent.
+  return { ...result, upiUri, qr: qrDataUrl(upiUri + '&mode=01') };
 }
 
 function readAndroid(req, data, now) {
